@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "pow-gate-core"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "base64",
  "getrandom 0.4.3",

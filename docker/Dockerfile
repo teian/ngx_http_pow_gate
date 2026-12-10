@@ -31,10 +31,10 @@ ARG RUST_TRIXIE_DIGEST=sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23
 # Same Alpine release as the nginx:alpine runtime image the module loads into.
 ARG RUST_ALPINE_RELEASE=3.24
 ARG RUST_ALPINE_DIGEST=sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33
-ARG NGINX_VERSION=1.31.10
-ARG NGINX_DEBIAN_DIGEST=sha256:a786635fd3c7b9a57ea089ab1c0713e510f3b548b65fe699ce3d59e4a926b37e
-ARG NGINX_ALPINE_DIGEST=sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
-ARG NGINX_SHA256=a9b690957fca84abdae8a9b52d66b1bb459282d7f01fe4b94b498ed8e977bdb3
+ARG NGINX_VERSION=1.31.11
+ARG NGINX_DEBIAN_DIGEST=sha256:cacb487b866d9ff19a3c0080eff3cd5279eb9fdf7cb87a8d7b2a48670c558d05
+ARG NGINX_ALPINE_DIGEST=sha256:05bbdd396baa23e1a0d84ea5d8794b5fc2ff3f1039570159041fd859d7fec96e
+ARG NGINX_SHA256=70a9423c0adb82c6092ce2aed7b724c0fb5a50ca15749b1be36f5d76eb19915e
 
 # Determinism knobs shared by both module builds: a fixed epoch, no incremental
 # artifacts, C locale/UTC, a single codegen unit (removes parallel-codegen

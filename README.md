@@ -14,7 +14,7 @@
 > accepted. See [security](docs/security.md).
 >
 > Builds, CI and [releases](https://github.com/teian/ngx_http_pow_gate/releases)
-> always cover the latest pinned **mainline 1.31.10 and stable 1.30.8**,
+> always cover the latest pinned **mainline 1.31.11 and stable 1.30.9**,
 > each on glibc/musl and amd64/arm64. Signed, reproducible modules are published
 > per release — see [Installing a released module](#installing-a-released-module).
 > To build a channel yourself:
@@ -522,7 +522,7 @@ daily job and published as a rebuild — see [docs/releasing.md](docs/releasing.
 
 ```bash
 # build against a CONFIGURED nginx source tree (./configure first — see below)
-export NGINX_SOURCE_DIR=/path/to/nginx-1.31.10
+export NGINX_SOURCE_DIR=/path/to/nginx-1.31.11
 cargo build --release -p ngx-http-pow-gate
 
 # the artifact, renamed to the name used in load_module:

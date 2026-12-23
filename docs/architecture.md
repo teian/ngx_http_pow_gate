@@ -128,7 +128,7 @@ Key points:
 
 | Zone | Size | Holds |
 | ---- | ---- | ----- |
-| `pow_gate_redemptions_v2` | 2 MiB | the store's random issuer, a clock high-water mark and the one-use ledger; not reserved when Redis is configured |
+| `pow_gate_redemptions_v3` | 2 MiB | the store's random issuer, a clock high-water mark, the one-use ledger (one table for proof-of-work, one for cheap redemptions) and the per-client counters; not reserved when Redis is configured |
 | `pow_gate_metrics_v2` | 256 KiB | the `(result, reason)` pairs and one row of counters per worker, summed by `pow_gate_status` |
 
 Both survive a graceful reload, because nginx hands the existing zone to the new
@@ -211,7 +211,7 @@ sequenceDiagram
     participant E as PoW engine
     participant U as Upstream
 
-    B->>A: POST /order (form body, clearance expired)
+    B->>A: POST /order (own form, clearance expired)
     A->>A: read body (≤ pow_gate_replay_max_body)
     A-->>B: 200 challenge.html + <script id="pow-replay">{method,url,type,body}
     B->>E: solve → POST /.pow/verify
@@ -226,7 +226,10 @@ a body. Bounded by `pow_gate_replay_max_body` (default `1m`, matching nginx's
 `client_max_body_size` default) because the body is buffered before the client
 has proven anything, and skipped for requests that never render the page
 (`Sec-Fetch-Dest` outside `document`/`iframe`/`frame`) or cannot carry a body
-back (`challenge:nojs`). Implementation:
+back (`challenge:nojs`). A request from another website is never captured, because
+the solver would repeat it as a same-origin one. The page is sent around the
+payload from the shared template, and each worker holds at most 16 MiB of payloads
+that clients have not read yet. Implementation:
 [`src/replay.rs`](../src/ngx-http-pow-gate/src/replay.rs) +
 [`core/replay.rs`](../src/pow-gate-core/src/replay.rs).
 
@@ -305,6 +308,8 @@ Implementation: [`src/verifier.rs`](../src/ngx-http-pow-gate/src/verifier.rs).
 | Spoofed good-bot User-Agent              | `verify:<name>` checks IP ranges + FCrDNS, not the UA string       |
 | Clearance cookie theft / sharing         | Per-request proof bound to a private key the thief doesn't have (`pow_gate_require_proof on`, needs page integration) |
 | Challenge/proof replay                      | Challenges redeem once across workers; proofs require freshness (not a per-proof nonce ledger)               |
+| One client exhausting the one-use store  | A share per client network (`pow_gate_client_redemptions`), and a separate table for cheap redemptions |
+| Another website using the challenge page to act on the origin | Only the site's own requests are re-issued; a cross-site visit asks before withheld cookies are sent (`pow_gate_confirm_cross_site`) |
 | Forged clearance cookie                  | HMAC-SHA256 with server-only `pow_gate_hmac_key_file`              |
 | Long-term precomputed PoW solutions   | Random salt, bound key/client/policy, short expiry and atomic one-use redemption        |
 | Abusive UA you want to hard-block        | `map … deny` → `403`, no challenge offered                         |

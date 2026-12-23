@@ -37,7 +37,7 @@ pow_gate_redis {
     namespace mysite;
     epoch_file /etc/pow/cluster.epoch;
     timeout 500;       # milliseconds, INCLUDING time in the queue
-    connections 4;    # active redemption sockets per nginx worker
+    connections 4;    # redemption sockets per nginx worker, kept open between jobs
     queue 64;         # additional queued redemptions per worker
     clock_skew 5;     # maximum difference from Redis TIME, in seconds
     # username powgate;
@@ -77,7 +77,9 @@ module sends one bounded `EVAL` operation. It atomically checks the configured
 epoch, checks Redis/client clock skew, applies a shared nondecreasing clock, and
 executes `SET spent-key 1 NX EX ttl`. The marker key is SHA-256 of the authenticated
 challenge token, never the solution nonce. Different valid nonces still compete
-for the same marker. TTL covers remaining validity, skew and a one-second margin.
+for the same marker. TTL covers remaining validity, skew and a one-second margin,
+counted from Redis' own clock, so that the marker outlives its token after a
+backward clock step too.
 
 Keys use one Redis hash tag per namespace:
 
@@ -94,13 +96,25 @@ cannot reopen a challenge reclaimed under the shared clock high-water mark.
 
 The socket pool uses nginx nonblocking connect/write/read events. Each worker
 has at most `connections` redemption sockets plus one reserved health socket,
-and at most `queue` waiting requests. Slots are reused; TCP connections are
-closed after each operation. Each job has one deadline covering its entire
-lifetime. Replies are limited to 1 KiB; request bodies retain the 8 KiB streaming
+and at most `queue` waiting requests. A connection whose reply was read completely
+is kept for the next job, up to `connections` per worker; after an error, a timeout
+or a cancelled request it is closed. Size Redis' `maxclients` for
+`workers × (connections + 1)` per gateway. Each job has one deadline covering its
+entire lifetime.
+
+The budget is shared by all clients of a worker, and a token remains valid for two
+minutes after it was spent. A worker therefore remembers up to 1,024 tokens it knows
+to be spent and refuses them, and tokens still in flight, with 409 without asking
+Redis. One client network (an IPv4 address or an IPv6 /64) may occupy a quarter of
+`connections + queue`; further submissions get 429 until one finishes.
+[`pow_gate_client_redemptions`](configuration.md#pow_gate_client_redemptions-n)
+applies to the local store only.
+
+Replies are limited to 1 KiB; request bodies retain the 8 KiB streaming
 limit. Client cancellation cancels queued/active I/O without deleting markers.
 
 Only confirmed acceptance mints a clearance. A known duplicate returns 409;
-expiry returns 400; queue saturation, timeout, protocol error, Redis OOM, auth
+expiry returns 400; a client over its share gets 429; queue saturation, timeout, protocol error, Redis OOM, auth
 failure, clock-skew rejection or unavailable primary returns 503. Ambiguous
 replies never retry the same redemption or undo a possibly committed marker.
 The browser obtains a fresh challenge instead.

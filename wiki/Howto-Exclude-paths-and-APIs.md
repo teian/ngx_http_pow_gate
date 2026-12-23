@@ -68,6 +68,10 @@ included. Two cases still need care:
   has to navigate or reload once. A form `POST` is different: the gate keeps the
   submitted body and re-sends it after the solve (`pow_gate_replay`, on by
   default).
+- **Another website posts to yours**: SAML or OIDC logins with `form_post`, payment
+  returns. The gate never re-sends a request it did not see your own site make, so
+  the message would be lost. Set `pow_gate off;` for those callback URLs; the
+  application verifies the message itself.
 - **Upload endpoints.** Set `pow_gate_replay off;` there so the gate never reads
   the body of an uncleared client.
 

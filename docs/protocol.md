@@ -14,7 +14,8 @@ SEC1 P-256 encoding; signatures are WebCrypto's 64-byte raw `r || s` ECDSA/SHA-2
 | POST | `{endpoint}verify` | Authenticate and atomically redeem a solution |
 | GET | `{endpoint}status` | [Confirm the sent clearance](#browser-clearance-confirmation) (204 / 409) and report the server time |
 | GET | `{endpoint}pass` | Atomically redeem a no-JS grant |
-| any | `{endpoint}trap` | [Honeypot](configuration.md#honeypot): logged, answered with 404 |
+| any | `{endpoint}trap` | [Honeypot](configuration.md#honeypot): logged when followed, answered with 404 |
+| any | `{endpoint}` + anything else | 404; never passed to the upstream |
 
 Unsupported methods return 405. Endpoints must resolve to the same policy and
 configuration as the protected content. For a different location's difficulty,
@@ -92,6 +93,7 @@ that challenge again. Invalid submissions never consume a valid challenge.
 | Invalid key, signature, binding, token, solution or expiry (reason logged in `$pow_gate_reason`) | 400 |
 | Challenge already redeemed | 409 |
 | Body exceeds 8192 bytes (declared or streamed) | 413 |
+| Client network over its [share](configuration.md#pow_gate_client_redemptions-n) | 429 |
 | Signing key/store unavailable or replay table saturated | 503 |
 
 A request-body filter rejects oversized decoded chunks before nginx buffers or
@@ -110,7 +112,8 @@ path. Reuse returns 409. A no-JS clearance never satisfies a PoW policy.
 ## The captured request (`pow-replay`)
 
 Not an endpoint — a block the module injects into the challenge page when the
-challenged request carried a body (`pow_gate_replay`, default on). It is how a
+challenged request carried a body and came from the site itself
+(`pow_gate_replay`, default on). It is how a
 form `POST` survives a challenge: the request comes back to the client that
 sent it, and the solver re-issues it after `/verify` succeeds.
 
@@ -135,11 +138,13 @@ Client contract (`assets/solver.js`):
 
 1. after the clearance cookie is set, read the block; absent → plain
    `location.reload()`, nothing was captured;
-2. `application/x-www-form-urlencoded` + `POST` → rebuild a hidden `<form>` and
-   submit it, so the browser owns redirects, history and rendering exactly as it
-   would have for the original submit;
+2. `POST` with a type a form can send (`application/x-www-form-urlencoded`,
+   `multipart/form-data`, `text/plain`) → rebuild a hidden `<form>` and submit it,
+   so the browser owns redirects, history, downloads and rendering, and applies the
+   response's headers, exactly as it would have for the original submit;
 3. anything else → `fetch` the raw bytes back with the original `Content-Type`,
-   then follow `res.redirected` or write the returned document out.
+   then follow `res.redirected` or show the answer as text. Never write it into the
+   page as HTML: that would run it on the protected origin without its headers.
 
 `<`, `>` and `&` are emitted as `\uXXXX` escapes, so the JSON can never close
 its own `<script>` block; `url` is rejected unless it is an absolute same-site
@@ -147,6 +152,28 @@ path free of quotes, angle brackets and control bytes. The payload is **not**
 signed — it never leaves the client that produced it, and a client that edits it
 merely sends a different request of its own, which a cleared client may do
 anyway. See [`core/replay.rs`](../src/pow-gate-core/src/replay.rs).
+
+## The cross-site marker (`pow-cross-site`)
+
+Injected in the same place when another website started the challenged request: any
+method but `GET`/`HEAD` that did not come from the site itself, and a `GET` marked
+`Sec-Fetch-Site: cross-site` with `pow_gate_confirm_cross_site on`.
+
+```html
+<script id="pow-cross-site" type="application/json">
+{"method":"GET","cookies":"1a2b3c4d,5e6f7a8b"}
+</script>
+```
+
+`cookies` lists digests of the cookie names the request carried (the first four
+bytes of their SHA-256, at most 64, without the clearance). It is absent with
+`pow_gate_confirm_cross_site off`. Client contract:
+
+1. send `cookies` back as `X-Pow-Seen` on the `status` request that confirms the
+   clearance. `X-Pow-Withheld: 1` in the response means that this same-origin request
+   carried cookies the original did not: ask the visitor before going on;
+2. go on with a reload after `GET`/`HEAD`, and otherwise with a `GET` of the same
+   URL, never by repeating the request.
 
 ---
 
@@ -185,10 +212,12 @@ private keys. PoW and rate limiting remain necessary.
 
 ## Worker coordination and deployment
 
-A fixed 2 MiB nginx shared-memory zone stores at most 32,768 live challenge
-redemptions. It uses the nginx process-shared mutex, checks at most 64 slots per
-operation, reuses expired slots and never evicts a live entry. Saturation returns
-503, including when a probe window fills before the theoretical slot limit.
+A fixed 2 MiB nginx shared-memory zone stores at most 32,768 live proof-of-work
+redemptions and 16,384 cheap ones (no-JS, or under 1,000 expected hashes). It uses
+the nginx process-shared mutex, checks at most 64 slots per table and operation,
+reuses expired slots and never evicts a live entry. Saturation returns 503,
+including when a probe window fills before the theoretical slot limit; a client
+network over its share gets 429.
 Both JS and no-JS redemption use this ledger. No per-client heap table grows in
 workers. Graceful reloads preserve the zone, issuer identity, spent challenges
 and cookies. Full restarts generate a fresh issuer, invalidating old tokens.

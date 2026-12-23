@@ -22,13 +22,25 @@ span subdomains only when their context/policy settings match. Configure matchin
 endpoints when a protected location overrides its difficulty or scope.
 
 One fixed **2 MiB shared-memory zone for the entire nginx instance** contains
-32,768 entries (40 bytes each, approximately 1.25 MiB) plus its issuer and nginx
-allocator metadata. It is not a 2 MiB allocation per worker. Critical sections
-are bounded to 64 probes, and the hot clearance path does not lock the table.
-Only fully verified JS/no-JS redemptions enter it; each stores a SHA-256 token
-identifier and expiry. Another valid nonce for the same challenge is still a
+32,768 entries for proof-of-work redemptions, 16,384 for cheap ones (24 bytes
+each), 32,768 client counters (16 bytes each), its issuer and nginx allocator
+metadata. It is not a 2 MiB allocation per worker. Critical sections are bounded
+to 64 probes per table, and the hot clearance path does not lock the zone.
+Only fully verified JS/no-JS redemptions enter it; each stores a 128-bit SHA-256
+token identifier and expiry. Another valid nonce for the same challenge is still a
 replay. Expired slots are reusable; live entries are never evicted. Capacity or
 probe-window exhaustion returns 503 instead of growing memory or allowing reuse.
+
+Because live entries stay, whoever fills a table keeps new visitors out for up to
+two minutes. Two rules limit that. One client network (an IPv4 address or an IPv6
+/64) may redeem `pow_gate_client_redemptions` times per two minutes, 512 by
+default, and gets 429 afterwards. No-JS grants and challenges below 1,000 expected
+hashes, which cost next to nothing, have the smaller table to themselves, so
+farming them cannot block visitors who did real work. An attacker with a few dozen
+IPv4 addresses, or an IPv6 allocation larger than /64, can still fill a table;
+combine the gate with request limits. Counters that find no free slot are skipped,
+never the one-use check.
+
 A streaming filter stops verification bodies above 8 KiB before the nginx save
 filter buffers/spools them, including unknown-length HTTP/2 and chunked HTTP/1.1
 bodies. An additional bounded collector protects the JSON parsing buffer.
@@ -48,14 +60,22 @@ v1 nodes do not enforce these guarantees. The documented custom-page solver src
 Custom pages should use that placeholder to receive the content fingerprint.
 Hardcoded unversioned URLs receive the current solver with `no-store`.
 
-The FCrDNS fallback also has explicit resource bounds: at most two resolver
-threads per nginx worker, a shared per-worker queue of 64 jobs, 512 KiB configured
-stack per resolver thread, and 2,048 cached verdicts per verifier/worker. Pending
-lookups are deduplicated; full queues/caches fail closed to challenge. Cache
-sweeps run at most once per second, and late results cannot recreate discarded
-entries. This replaces the old thread-per-IP and unbounded-cache behavior.
-Resolver threads and cache entries are allocated lazily. System-resolver delays
-can still reduce DNS-verification availability, but cannot create more threads.
+The FCrDNS fallback also has explicit resource bounds. Per nginx worker there are
+two resolver threads for first-time lookups and one for renewals, each group with
+its own queue of 64 jobs, and 512 KiB configured stack per thread. Per
+verifier/worker there are at most 2,048 confirmed and 2,048 refused verdicts.
+Pending lookups are deduplicated, and one client network (an IPv4 /24 or IPv6 /48)
+may have four in flight. Full queues fail closed to challenge, and late results
+cannot recreate discarded entries. Resolver threads and cache entries are allocated
+lazily.
+
+Anyone can cause a refused verdict or a slow lookup; only a real crawler can cause
+a confirmed one. Hence refused verdicts have their own pool, expire after at most
+five minutes, and make room when it is full. A confirmed verdict is renewed on the
+separate thread during the last quarter of `fcrdns_ttl`, while it still admits the
+crawler. An attacker with many networks and slow reverse DNS can still delay the
+*first* confirmation of a new crawler address, because the system resolver offers no
+deadline per lookup. Crawlers with a published IP-range feed do not depend on DNS.
 Configured IP-range feeds and normal nginx connection/body buffers have their
 own memory costs; the 2 MiB bound refers specifically to replay state.
 
@@ -124,6 +144,35 @@ Limits:
 - The file holds the store identity, not the HMAC key. Knowing it does not
   allow forging a token, but it must not be shared between instances: two
   stores with one identity each redeem a solution once.
+
+## Requests other websites start
+
+The gate answers a request with a page of its own on the protected origin, and that
+page then acts there. Three rules keep this from lending the origin's authority to
+another website:
+
+- Only a request the site itself sent is captured and re-issued
+  ([`pow_gate_replay`](configuration.md#pow_gate_replay-on--off)). Re-issuing a
+  foreign form would turn it into a same-origin submission, with the visitor's
+  `SameSite` cookies and the site's own `Origin`.
+- A page that another website's link led to asks before it reloads, if the reload
+  would send cookies the browser had withheld
+  ([`pow_gate_confirm_cross_site`](configuration.md#pow_gate_confirm_cross_site-on--off)).
+- The answer to a re-issued request is rendered by the browser as a normal
+  navigation, under the headers the application sent, or shown as text. It is never
+  written into the challenge page.
+
+All three rely on what the browser reports about a request. They protect visitors
+from other websites; a client that forges these headers only affects itself.
+
+## Request framing
+
+The gate answers in the ACCESS phase, before any content handler. It therefore
+discards an unread request body itself before every response, sends no body in
+reply to `HEAD`, and ends the connection when a body cannot be read. Otherwise the
+leftover bytes would be parsed as another request or response, on a connection that
+a proxy may share between users. `tests/pow-clearance/hardening-test.py` checks this
+on the wire.
 
 ## Operational limits
 

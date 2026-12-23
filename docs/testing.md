@@ -346,6 +346,8 @@ python3 tests/pow-clearance/native-test.py "$POW_NGINX" "$POW_MODULE"
 python3 tests/pow-clearance/reload-test.py "$POW_NGINX" "$POW_MODULE"
 python3 tests/pow-clearance/restart-test.py "$POW_NGINX" "$POW_MODULE"
 python3 tests/pow-clearance/feeds-test.py "$POW_NGINX" "$POW_MODULE"
+python3 tests/pow-clearance/hardening-test.py "$POW_NGINX" "$POW_MODULE"
+python3 tests/pow-clearance/examples-test.py "$POW_NGINX" "$POW_MODULE"
 npm ci --ignore-scripts --prefix tests/browser
 (cd tests/browser && npx playwright install chromium firefox)
 npm test --prefix tests/browser
@@ -358,6 +360,16 @@ silent workers, old cookie names, cookie refusal and concurrent tabs. Both
 Chromium and Firefox are covered. `POW_BROWSERS=chromium` narrows the run; optional
 `POW_CHROMIUM` / `POW_FIREFOX` select executable paths. Browser/module copies are
 isolated so rebuilding the module cannot overwrite a mapped test binary.
+
+`cross-site.mjs`, the second browser suite, covers requests that start on another
+website (links with withheld `SameSite` cookies, forms) and the site's own forms,
+uploads and contained responses coming back after a challenge.
+
+`hardening-test.py` holds the wire-level regressions from the December 2026 security
+review: undecodable paths, unknown endpoint paths, unread bodies, `HEAD`, pipelining,
+capture rules and memory, the honeypot, per-client shares, and decisions across
+internal redirects. `examples-test.py` runs the example includes and checks whom
+their limits count as one client. Both need an nginx with the realip module.
 
 The feed suite runs two providers with independent failure/expiry and rejects
 zero/invalid/overflowing refresh times. The native suite runs the existing
@@ -379,6 +391,7 @@ never point it at a shared/deployed service. It creates random test namespaces,
 cleans its own keys, and uses isolated nginx masters. It includes the existing
 security and HTTP/2 suites plus cross-node redemption races, no-JS, restart/reload,
 ACL authentication, OOM, clock high-water, queue/deadline limits, client aborts,
+replay floods, connection reuse, connections of clients that reset,
 namespace separation, epoch rotation and missing-state fencing.
 
 CI runs these native/browser/Redis suites on both pinned nginx channels, in

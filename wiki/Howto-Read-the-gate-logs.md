@@ -33,11 +33,11 @@ writes.
 | `off` | gate disabled for this location | `disabled` |
 | `bypass` | let through to your upstream | `trusted`, `allow`, `verified_range`, `verified_dns`, `clearance` |
 | `deny` | refused with `403`, or the status of a `deny:<status>` decision | `policy` |
-| `honeypot` | the hidden trap link on the challenge page was requested | `trap` |
+| `honeypot` | the hidden trap link on the challenge page was followed | `trap` |
 | `challenge` | a challenge page was served | `no_clearance`, `verifier_unconfirmed`, `feed_stale`, `proof_skew` |
 | `issued` | a challenge (or no-JS grant) was handed out | `pow`, `nojs` |
 | `accepted` | a solution was accepted and a clearance minted | `pow`, `nojs` |
-| `rejected` | a submission or status probe was refused | `wrong_solution`, `challenge_expired`, `bad_token`, `replay`, `expired`, `invalid_key`, `invalid_submission`, `invalid_grant`, `body_too_large`, `proof_skew` |
+| `rejected` | a submission or status probe was refused | `wrong_solution`, `challenge_expired`, `bad_token`, `replay`, `expired`, `invalid_key`, `invalid_submission`, `invalid_grant`, `body_too_large`, `proof_skew`, `client_limit`, `unknown_endpoint`, `trap_not_followed` |
 | `error` | the gate could not do its job | `issuer_unavailable`, `redemption_unavailable` |
 | `asset` | the solver script was served | `solver` |
 
@@ -73,6 +73,9 @@ grep -c 'pow=accepted' /var/log/nginx/pow.log
 | `feed_stale` | an IP-range feed has not refreshed within `ip_ranges_max_stale`. Check outbound HTTPS from the nginx host. |
 | A steady stream of `proof_skew` or `challenge_expired` | client clocks are wrong, or a custom client ignores the server time. |
 | `redemption_unavailable`, `issuer_unavailable` | the redemption store is full or Redis is unreachable; the gate fails closed. |
+| `client_limit` | one address (or IPv6 /64) redeemed more than its share. For a legitimate large network raise `pow_gate_client_redemptions`; if it hits everyone, nginx sees your proxy's address ([fix](Howto-Run-behind-a-load-balancer)). |
+| `unknown_endpoint` | a request for a path under `/.pow/` that does not exist; usually a scanner. |
+| `trap_not_followed` | a browser loaded the trap URL without following the link, for example as an image on another page. Not a bot signal. |
 | `replay` | a solution or grant was submitted twice. Occasional double-submits are normal; a stream of them is someone reusing solutions. |
 | Every asset of a page comes back as `text/html` | assets are being challenged — see [troubleshooting.md](https://github.com/teian/ngx_http_pow_gate/blob/main/docs/troubleshooting.md). |
 

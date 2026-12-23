@@ -52,8 +52,9 @@ styling are up to you.
 | `pow-progress`  | `<progress>` **or** any element | If it has `.value`, sets `0..100`; else sets `style.width = N%` |
 | `pow-percent`   | any text element               | Sets `.textContent` to the integer percent         |
 | `pow-error`     | any element (start hidden)     | Sets `style.display = "block"` on failure          |
+| `pow-confirm`   | any element (start `hidden`)   | Rarely: shows a question and a button when another website led here ([why](configuration.md#pow_gate_confirm_cross_site-on--off)). Without the element the solver appends one to `<body>` |
 
-All four are optional in the sense that the solver guards each lookup — a missing
+All of them are optional in the sense that the solver guards each lookup — a missing
 id just means that piece of feedback isn't shown. But omitting `pow-error` hides
 failures from the user, and omitting progress elements makes the wait opaque, so
 include them unless you have a reason not to.
@@ -95,7 +96,7 @@ at config-load time, when the page is cached.
 
 ### The one per-request insertion: the captured request
 
-When the challenged request carried data — a form `POST` that ran into an
+When a request the site itself sent carried data — a form `POST` that ran into an
 expired clearance, or any other method that can carry a body — the module
 injects one block immediately before the page's last `</body>`:
 
@@ -110,7 +111,8 @@ is not lost (see [`pow_gate_replay`](configuration.md#pow_gate_replay-on--off)).
 Nothing to add to your page — just keep a `</body>` in it; without one the block
 is appended at the end, which still works but is worth avoiding. The block is
 inert data (`type="application/json"`, never executed), and pages carrying one
-are served `Cache-Control: no-store`.
+are served `Cache-Control: no-store`. A page that another website led to carries a
+similar `pow-cross-site` block instead ([protocol](protocol.md#the-cross-site-marker-pow-cross-site)).
 
 ---
 
@@ -262,7 +264,8 @@ How it works:
 **Add a language:** add a two-letter key with the same string set to the `I18N`
 object in the page's `<head>` script (keep the diacritics correct). Use the same
 keys (`title`, `heading`, `sub`, `preparing`, `requesting`, `verifying`, `done`,
-`error_failed`, `clock_skew`, `retry`, `foot`) so the solver picks them up.
+`error_failed`, `clock_skew`, `cross_site`, `continue`, `retry`, `foot`) so the
+solver picks them up. `{url}` in `cross_site` is replaced with the page's address.
 `clock_skew` is shown below a failed check when the device clock differs from the
 server by 60 s or more; `{diff}` is replaced with e.g. `5 min` or `3 h`. In a *custom* page,
 mirror this structure — set `window.__POW_I18N__` with at least the `preparing` /

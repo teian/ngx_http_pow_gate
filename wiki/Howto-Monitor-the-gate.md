@@ -40,6 +40,7 @@ Useful ratios:
 | Is someone farming challenges? | `issued` far above `accepted` |
 | Are clients' clocks a problem? | `rejected{reason="challenge_expired"}` or `proof_skew` rising |
 | Is the replay store full? | any `error{reason="redemption_unavailable"}` |
+| Is one client taking more than its share? | `rejected{reason="client_limit"}` |
 
 ## 2. Charge more while the machine is busy
 
@@ -62,8 +63,8 @@ sent back to the challenge page.
 ## 3. Act on the honeypot
 
 The built-in challenge page has a link no person can see or reach. A client
-that requests it is crawling the page source. The gate logs it and answers
-`404`:
+that follows it is crawling the page source. The gate logs it and answers
+`404`. (Browsers that load the URL because another page embeds it are not logged.)
 
 ```text
 2026/11/26 10:12:01 [warn] 71#71: *9 pow_gate honeypot hit, client: 203.0.113.9, server: example.com, request: "GET /.pow/trap HTTP/1.1"
@@ -73,7 +74,7 @@ A fail2ban filter (`/etc/fail2ban/filter.d/pow-gate-honeypot.conf`):
 
 ```ini
 [Definition]
-failregex = pow_gate honeypot hit, client: <HOST>,
+failregex = ^\s*\[warn\] \d+#\d+: \*\d+ pow_gate honeypot hit, client: <HOST>, server:
 ```
 
 and a jail:
@@ -87,8 +88,14 @@ maxretry = 1
 bantime  = 1d
 ```
 
+Keep the `^` and everything before `<HOST>`. nginx copies headers such as `Referer`
+into other error messages, so a looser pattern lets anyone have an address of their
+choice banned. If you use an earlier version of this filter, replace it.
+
 Add `Disallow: /.pow/` to `robots.txt` first, so that crawlers which respect it
-never see the trap.
+never see the trap. Use the jail on HTTPS sites only: browsers do not tell a
+plain-HTTP site that a request comes from an image on another page, so there a
+harmless visitor can look like a hit.
 
 ## 4. Keep clearances across a restart
 

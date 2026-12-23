@@ -176,7 +176,8 @@ and redemption per iteration, the only path that consults the pre-restart
 floor. Its rate is limited by the client's solving work, and it is kept low on
 purpose: the local store holds 32,768 redeemed challenges until they expire, so
 a sustained rate above that capacity per challenge lifetime is refused with
-503 by design.
+503 by design. The load generator is a single client, so later versions also need
+`pow_gate_client_redemptions 0;` for this mode, or it gets 429 after 512 solves.
 
 ```bash
 python3 scripts/compare-performance.py \
@@ -414,15 +415,15 @@ from hiding code changes. Configured nginx sources are cached before source COPY
 See Docker's [cache guidance](https://docs.docker.com/build/cache/optimize/).
 
 The default local backend still reserves one 2 MiB shared zone per nginx
-instance, with 32,768 fixed 40-byte entries and at most 64 probes under its
-shared mutex. Cookie checks do not lock this zone. Slots are a capacity ceiling,
+instance, with 49,152 fixed 24-byte entries, 32,768 client counters and at most 64
+probes per table under its shared mutex. Cookie checks do not lock this zone. Slots are a capacity ceiling,
 not a guaranteed acceptance rate; probe-window saturation returns 503 without
 evicting live entries. Redis mode omits the local zone and uses the bounded
 native-event transport described in [redis.md](redis.md).
 
-DNS fallback retains at most two resolver threads per worker with 512 KiB stacks,
-a shared 64-job queue and 2,048 cached verdicts per verifier/worker. Resources are
-lazy; cache maintenance is throttled to once per second. The streaming 8 KiB
+DNS fallback retains at most three resolver threads per worker with 512 KiB stacks,
+two 64-job queues and 2,048 cached verdicts of each kind per verifier/worker.
+Resources are lazy. The streaming 8 KiB
 verification-body limit, feed bounds and fail-closed behavior are unchanged.
 
 A separate Linux/amd64 memory snapshot after handshake and one second of signed

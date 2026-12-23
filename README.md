@@ -131,7 +131,9 @@ This is the exact branch logic in [`src/access.rs`](src/ngx-http-pow-gate/src/ac
 flowchart TD
     start([request enters ACCESS phase]) --> en{pow_gate on?}
     en -- no --> pass1[/NGX_DECLINED → upstream/]
-    en -- yes --> tr{trusted == 1?<br/>$pow_trusted via geo}
+    en -- yes --> own{path under<br/>pow_gate_endpoint?}
+    own -- yes --> route[/module route, or 404/]
+    own -- no --> tr{trusted == 1?<br/>$pow_trusted via geo}
     tr -- yes --> pass2[/NGX_DECLINED → upstream/]
     tr -- no --> dec{$pow_decision?}
 
@@ -144,7 +146,7 @@ flowchart TD
     ver -- no --> clr{valid clearance?<br/>cookie HMAC + per-request proof}
 
     clr -- yes --> pass5[/NGX_DECLINED → upstream/]
-    clr -- no --> post{"body to keep?<br/>POST/PUT/… + pow_gate_replay"}
+    clr -- no --> post{"body to keep?<br/>the site's own POST/PUT/…<br/>+ pow_gate_replay"}
     post -- yes --> capture[/"200 challenge page<br/>+ the captured request"/]
     post -- no --> serve[/200 challenge page/]
 ```
@@ -152,7 +154,8 @@ flowchart TD
 A challenged `POST` would otherwise be lost: the gate answers the submit with
 the challenge page, and the reload afterwards is a `GET`. So the module reads
 the body and hands the request back inside that page, where the solver re-issues
-it once the clearance is minted — no request payload is retained server-side. See
+it once the clearance is minted — no request payload is retained server-side.
+Requests that another website started are challenged but never re-issued. See
 [`pow_gate_replay`](docs/configuration.md#pow_gate_replay-on--off).
 
 ---
@@ -294,9 +297,10 @@ Every directive at a glance. Full reference (contexts, defaults, edge cases) in
 | `pow_gate_clearance_ttl`   | http, server, location    | `<time>`       | How long a clearance lasts (default `12h`)         |
 | `pow_gate_proof_skew`      | http, server, location    | `<time>`       | Per-request proof validity window (default `5s`)   |
 | `pow_gate_require_proof`   | http, server, location    | `on`\|`off`    | Demand `X-Pow-Proof` on fetch/XHR (default `off`)  |
-| `pow_gate_endpoint`        | http, server, location    | `<prefix>`     | Internal route prefix (default `/.pow/`)           |
-| `pow_gate_replay`          | http, server, location    | `on`\|`off`    | Keep a challenged `POST` (any data-carrying method) alive across the challenge (default `on`) |
+| `pow_gate_endpoint`        | http, server, location    | `<prefix>`     | Internal route prefix (default `/.pow/`); must start and end with `/` |
+| `pow_gate_replay`          | http, server, location    | `on`\|`off`    | Keep the site's own challenged `POST` (any data-carrying method) alive across the challenge (default `on`) |
 | `pow_gate_replay_max_body` | http, server, location    | `<size>`       | Largest body captured for that replay (default `1m`, matching `client_max_body_size`) |
+| `pow_gate_confirm_cross_site` | http, server, location | `on`\|`off`    | Ask before a page another website led to is reloaded with `SameSite` cookies the browser withheld (default `on`) |
 | `pow_gate_cookie_name`     | http, server, location    | `<name>`       | Clearance cookie base name (default `pow_clearance`) |
 | `pow_gate_cookie_scope_suffix` | http, server, location | `on`\|`off`   | Append a scope-derived suffix to the cookie name (default `on`) |
 | `pow_gate_cookie_domain`   | http, server, location    | `<domain>`     | Cookie `Domain=` (default host-only)               |
@@ -307,12 +311,13 @@ Every directive at a glance. Full reference (contexts, defaults, edge cases) in
 | `pow_gate_cookie_partitioned` | http, server, location | `on`\|`off`    | Cookie `Partitioned` flag for gated iframes (default `off`) |
 | `pow_gate_status`          | location             | —              | Serve the outcome counters (Prometheus text format) |
 | `pow_gate_state_file`      | http                 | `<file>`       | Keep clearances across a full restart without Redis |
+| `pow_gate_client_redemptions` | http              | `N`            | Clearances one client network may redeem per two minutes from the local store (default `512`, `0` = no limit) |
 | `pow_gate_verifier <name>` | http (block)         | `{ … }`        | Verified good-bot allowlist (IP ranges + FCrDNS)   |
 | `pow_gate_redis`           | http (block)         | `{ … }`        | Optional Redis backend for one-use redemption across gateways |
 
-Every directive except the two blocks, `pow_gate_status` and
-`pow_gate_state_file` **inherits** `http → server
-→ location` and can be overridden at any level — set the tunables once high up,
+Every directive except the two blocks, `pow_gate_status`,
+`pow_gate_state_file` and `pow_gate_client_redemptions` **inherits**
+`http → server → location` and can be overridden at any level — set the tunables once high up,
 flip exceptions low down. The blocks are `http`-only: `pow_gate_verifier`
 registers a global named allowlist used by `verify:<name>` from anywhere, and
 `pow_gate_redis` is instance-wide. Inside the verifier block:
@@ -415,7 +420,8 @@ Related building blocks, all plain nginx configuration:
   passage for chat and social preview fetchers.
 - [examples/metrics.conf](examples/metrics.conf) — a private counters endpoint.
 - [examples/regular-traffic-limits.conf](examples/regular-traffic-limits.conf) —
-  global request limits for cleared traffic, starting in dry-run mode.
+  request limits per client network, starting in dry-run mode, and where to put a
+  total so that uncleared clients cannot use it up.
 - [examples/asn-policy.conf](examples/asn-policy.conf) — per-ASN decisions via
   the optional GeoIP2 module feeding the same `map`.
 - [examples/solver-gzip.conf](examples/solver-gzip.conf) — compression for the
@@ -559,12 +565,13 @@ CPU and HTTP measurements, conditions and limits are recorded in
 [docs/performance.md](docs/performance.md).
 
 The default local replay backend reserves one **2 MiB shared-memory zone per nginx instance**,
-with 32,768 entries and bounded probing. Cookie checks do not lock that table.
+with 32,768 entries for proof-of-work redemptions, a separate table for cheap ones,
+a share per client network and bounded probing. Cookie checks do not lock it.
 DNS jobs, resolver threads, verdict caches and verification bodies are bounded.
 Full methodology, memory snapshots and reproduction commands are in
 [docs/performance.md](docs/performance.md). Security guarantees, limitations and
 the optional Redis cluster backend are in [docs/security.md](docs/security.md).
-A complete initial [global limits include](examples/regular-traffic-limits.conf)
+An initial [request limits include](examples/regular-traffic-limits.conf)
 is available for regular traffic; it starts in dry-run mode for tuning.
 [Alternative PoW experiments](experiments/pow/README.md) measure verifier costs
 for Argon2id and HashX; production retains SHA-256.
@@ -582,7 +589,7 @@ Performance tests run only on Linux/amd64. Dated local review results are in
 
 | Area | Evidence |
 | ---- | -------- |
-| Crypto engine — PoW, clearance, ECDSA proof, context binding, IP-ranges (`src/pow-gate-core`) | **84 portable / 85 accelerated tests** green (`cargo test -p pow-gate-core`, with/without `--features native-crypto`) |
+| Crypto engine — PoW, clearance, ECDSA proof, context binding, IP-ranges (`src/pow-gate-core`) | **101 portable / 102 accelerated tests** green (`cargo test -p pow-gate-core`, with/without `--features native-crypto`) |
 | Browser solver (`assets/solver.js`) | real WebCrypto keygen + 256-bit PoW across Web Workers + proof + IndexedDB; server-anchored clock covered by `node --test` |
 | Challenge pages (`assets/challenge.html`, `challenge-nojs.html`) | themed (light/dark) + i18n (26 languages) + clock warning; no-JS page works in lynx/w3m |
 | Challenge tiers — `challenge:js`, `challenge:<N>`, `challenge:nojs[:secs]` | difficulty HMAC-bound into the token; a weaker clearance never satisfies a stronger policy |
@@ -594,18 +601,22 @@ Performance tests run only on Linux/amd64. Dated local review results are in
 | Clearance cookie + per-request proof validation | scoped cookie + `X-Pow-Proof` checked against the cookie-bound key |
 | One-use redemption — shared-memory ledger, optional Redis backend | reload and cross-node/failure suites (`tests/pow-clearance`) |
 | Full handshake: challenge → solve → verify → confirm → cleared | e2e stage green over HTTP/1.1, HTTP/2 and HTTP/3 |
-| **Challenged `POST` survives** — body captured into the page, re-issued by the solver | e2e: the payload comes back verbatim; `off` / oversized bodies fall back |
+| **Challenged `POST` survives** — body captured into the page, re-issued by the solver | e2e: the payload comes back verbatim; `off`, oversized and cross-site requests fall back. Browser suite: forms, uploads and downloads in Chromium and Firefox |
+| Request framing, foreign requests, per-client shares | `hardening-test.py` on the wire, `cross-site.mjs` in real browsers |
 | **Good-bot verifier** — `pow_gate_verifier {}` block, IP-range feed fetch + refresh + staleness expiry, CIDR match, FCrDNS, client-IP parse | **e2e: a `verify:<name>` UA is allowed via the live IP-range feed** |
 | Outcome variables — `$pow_gate_result`, `$pow_gate_reason`, `$pow_gate_difficulty`, `$pow_gate_cookie_name` | exercised in the native and Redis suites |
 | Metrics — `pow_gate_status`, shared-memory counters per result/reason | e2e: the counters include the outcomes the run produced |
 | Policy inputs — `pow_gate_weights` / `$pow_gate_score`, `$pow_gate_load`, `pow_gate_difficulty_scale`, `deny:<status>` | e2e: scores select the decision, a scaled challenge redeems, `deny:444` closes the connection |
 | Honeypot — hidden link to `{endpoint}trap` on the challenge page | e2e: the link is on the page, a hit answers `404` and is counted |
 | Restart survival — `pow_gate_state_file` | `restart-test.py`: clearances survive, pre-restart challenges and grants are refused |
-| Bundled rules and examples — `rules/`, `examples/` | `nginx -t` loads all of them in both smoke images |
+| Bundled rules and examples — `rules/`, `examples/` | `nginx -t` loads all of them in both smoke images; `examples-test.py` checks what the limits and the ASN policy do |
 
 ### Known limitations
 
-- A challenged request is only replayed when the challenge page can run: a
+- A challenged request is only replayed when the site itself sent it. A `POST`
+  from another website (SAML or OIDC `form_post` logins, payment returns) loses its
+  body; turn the gate off for such callback endpoints.
+- It is also only replayed when the challenge page can run: a
   `fetch`/XHR call gets the HTML page as its answer and must re-solve itself,
   and the `challenge:nojs` tier cannot carry a body back at all. Bodies over
   `pow_gate_replay_max_body` (default `1m`, matching nginx's

@@ -44,6 +44,8 @@ gate.
 | `pow_gate_endpoint`        | http, server, location    | `<prefix>`   | `/.pow/`    | `LocationConf.endpoint`         |
 | `pow_gate_replay`          | http, server, location    | `on`\|`off`  | `on`        | `LocationConf.replay`           |
 | `pow_gate_replay_max_body` | http, server, location    | `<size>`     | `1m`        | `LocationConf.replay_max_body`  |
+| `pow_gate_confirm_cross_site` | http, server, location | `on`\|`off`  | `on`        | `LocationConf.confirm_cross_site` |
+| `pow_gate_client_redemptions` | http                   | `N`          | `512`       | `MainConf.client_redemptions`   |
 | `pow_gate_cookie_name`     | http, server, location    | `<name>`     | `pow_clearance` | `LocationConf.cookie_name`  |
 | `pow_gate_cookie_scope_suffix` | http, server, location | `on`\|`off` | `on` | [Scope-derived cookie-name suffix](#scoped-cookie-names-and-migration-050) |
 | `pow_gate_cookie_domain`   | http, server, location    | `<domain>`   | host-only   | `LocationConf.cookie_domain`    |
@@ -222,8 +224,10 @@ location /search/ {
 }
 ```
 
-The default 2 MiB replay table is shared by all workers and survives graceful
+The default 2 MiB replay store is shared by all workers and survives graceful
 reloads. Its full restart invalidates cookies/challenges; saturation returns 503.
+[`pow_gate_client_redemptions`](#pow_gate_client_redemptions-n) keeps one client
+from saturating it.
 The optional [Redis backend](redis.md) supports multiple instances and survives
 process restarts. See [security.md](security.md) for limits and guarantees.
 
@@ -330,8 +334,13 @@ module scripts and preloads use `mode: cors` yet still cannot carry headers.
 
 The URL prefix for the internal routes the module serves
 (`challenge`, `solver.js`, `verify`, `status`, `pass`). Change it if `/.pow/` collides with your
-app. Must start and end with `/`. The same value is injected into the page as
-`{{endpoint}}`.
+app. Must start and end with `/` and name a path of its own; `nginx -t` rejects
+anything else. The same value is injected into the page as `{{endpoint}}`.
+
+The whole prefix belongs to the module. A path under it that is not one of these
+routes is answered with `404` (`reason=unknown_endpoint`) and never reaches the
+upstream, because these routes are served before any decision or clearance check.
+Do not choose a prefix under which your application serves something itself.
 
 ### `pow_gate_replay on | off;`
 
@@ -346,6 +355,20 @@ body) and `CONNECT` (not a request-response exchange). What decides is whether
 the request actually declared a body, and the method is echoed back **verbatim**
 — HTTP methods are case-sensitive.
 
+Only requests **the site itself** sent are kept. The solver re-issues the request
+from a page on your origin, so the repeat carries `SameSite` cookies and your own
+`Origin`; doing that for a form on another website would defeat your
+application's CSRF protection. A request counts as the site's own when the
+browser says `Sec-Fetch-Site: same-origin` (or `none` without a foreign `Origin`).
+Browsers without fetch metadata, and all browsers on plain-HTTP sites, need an
+`Origin` header that matches the `Host` nginx receives.
+
+> **Callbacks that arrive as a cross-site `POST`** — SAML and OIDC `form_post`
+> logins, some payment providers — are therefore not carried across a challenge,
+> and a `SameSite=Lax` clearance cookie does not accompany them either. Turn the
+> gate off for those endpoints (`pow_gate off;`); they authenticate the message
+> themselves.
+
 A clearance expires while a page is open; the user submits the form; the gate
 answers that `POST` with the challenge page. Once the solve finishes there is
 nothing left to submit — reloading re-issues a `GET`, or makes the browser ask
@@ -359,9 +382,11 @@ sending back to that same client:
 </script>
 ```
 
-`solver.js` re-issues it the moment the clearance cookie is set — as a real
-form submit for `application/x-www-form-urlencoded` bodies (so redirects,
-history and rendering keep their native semantics), through `fetch` otherwise.
+`solver.js` re-issues it the moment the clearance cookie is set. What a form can
+send (`application/x-www-form-urlencoded`, `multipart/form-data` including files,
+`text/plain`) goes back as a real form submit, so redirects, history, downloads
+and the response's own security headers work as usual. Anything else goes through
+`fetch`, and its answer is shown as plain text.
 Request-body replay stores no server-side payload, because the client
 already has the data. The page carrying it is sent `Cache-Control: no-store`.
 
@@ -373,11 +398,15 @@ client is still challenged and still gets through):
   blind is exactly what the budget exists to prevent. (A body over
   `client_max_body_size` never gets this far: nginx `413`s it before the gate
   runs.);
+- requests from another website, or whose origin cannot be told (see above). The
+  solver then opens the page with a `GET` instead of offering to resend;
 - requests the browser marks as ones that will not render the page —
   `Sec-Fetch-Dest` other than `document`, `iframe` or `frame`. A `fetch`/XHR
   call gets the challenge page as inert bytes, so there is nothing to replay
-  from; API clients must handle a re-solve themselves. A client that sends no
-  `Sec-Fetch-*` metadata at all *is* captured (it may be an older browser);
+  from; API clients must handle a re-solve themselves;
+- anything beyond 16 MiB of captured requests that one worker still has to
+  deliver. The page stays in memory until the client has read it, so without a
+  total many slow clients could exhaust it. One request always fits;
 - the `challenge:nojs` tier — a meta-refresh cannot carry a body, and without
   JavaScript nothing can re-issue the request.
 
@@ -407,6 +436,51 @@ budget for un-cleared clients than the body limit you otherwise accept.
 
 On file-upload locations prefer `pow_gate_replay off;` over reasoning about
 sizes at all.
+
+### `pow_gate_confirm_cross_site on | off;`
+
+> Context: `http`, `server`, `location` · Default: `on`
+
+After the solve the page reloads itself. Browsers treat that reload as a request
+from your own site, even when a link on another website led to the page. Cookies
+marked `SameSite=Strict`, which the browser withheld from the original request,
+can go along with the reload (Chromium does this; Firefox keeps withholding them).
+Without a check, a link like `/account/unlink?id=5` on a foreign page would run in
+the visitor's session, which `Strict` is meant to prevent.
+
+With `on`, the challenge page of a cross-site request carries digests of the
+cookie names that arrived. Before leaving the page, the solver has
+`{endpoint}status` compare them with those of its own, same-origin request. Only
+if that one carries more cookies is the visitor shown the address and asked to
+continue. A visitor without such cookies, for example coming from a search engine
+for the first time, never notices.
+
+Set `off` where something in front of nginx adds a cookie to every first response
+(a load balancer's sticky-session cookie looks like a withheld one, so first-time
+visitors from other sites would be asked too) and your application does not rely on
+`SameSite=Strict` for `GET` requests. The check needs fetch metadata, which
+browsers send only to HTTPS sites. Independently of it, do not let a `GET` change
+anything on the strength of `SameSite=Strict` alone; the no-JS tier redirects from
+your own site as well.
+
+### `pow_gate_client_redemptions N;`
+
+> Context: `http` · Default: `512` · `0` = no limit · local store only
+
+How many challenges and no-JS grants one client network may redeem within two
+minutes, the lifetime of a challenge. A client network is one IPv4 address or one
+IPv6 /64. Beyond that the answer is `429` (`reason=client_limit`).
+
+Entries of the one-use store are never evicted while they are live, so without a
+limit a single client could fill it and keep every new visitor out. The default
+allows about four *new* visitors per second behind one shared address (company or
+carrier NAT); visitors who hold a clearance do not count. Raise it if you see
+`client_limit` for a legitimate network. If you see it for everyone, nginx
+probably sees your load balancer's address instead of the client's: configure
+realip first.
+
+This limits how much of the store one client takes, not its request rate. Put a
+[`limit_req`](#global-limits-for-regular-traffic) in front of the gate as well.
 
 ---
 
@@ -698,17 +772,26 @@ with `limit_req` rather than cranking difficulty to extremes.
 
 [`examples/regular-traffic-limits.conf`](../examples/regular-traffic-limits.conf)
 is a complete include for the `http {}` context. Initial budgets are 5 dynamic
-requests/second/IP (burst 20), 40 asset requests/second/IP (burst 80), 200 total
-requests/second (burst 100), 32 concurrent requests/IP and 300 total. Its zones
-reserve 5.125 MiB shared across workers, separately from the gate's 2 MiB zone.
+requests/second (burst 20), 40 asset requests/second (burst 80) and 32 concurrent
+requests, each per client network: one IPv4 address or one IPv6 /64. Its zones
+reserve 5 MiB shared across workers, separately from the gate's 2 MiB zone.
 These are starting budgets, not measured Animexx capacity. It starts in dry-run
 mode: log `$limit_req_status` and `$limit_conn_status`, inspect representative
 traffic including shared NATs, then turn both dry-run directives off to enforce.
 No cookie or claimed bot User-Agent exempts traffic from these limits.
 
-The total uses one constant key across vhosts. Static classification only affects
-the per-IP budget; even a dynamic URL ending in `.js` remains under the total
-budget. Use actual static locations if your routing permits a stricter split.
+nginx applies `limit_req` and `limit_conn` *before* the gate. They count every
+request, including those that only get a challenge page and those to `/.pow/`, not
+just cleared traffic. For that reason the include sets no site-wide total: with one
+in front of the gate, five to ten addresses that never solved a challenge could use
+it up and lock out all cleared visitors. Cap the whole behind the gate instead,
+with `max_conns` on the upstream or a `limit_req` on an internal server that only
+the gated location proxies to; the include shows both.
+
+A dry run applies to every limit of the `http {}` block, not only to those in the
+include. Add `limit_req_dry_run off;` next to limits of yours that must stay on.
+A dynamic URL ending in `.js` gets the asset budget. Use actual static locations if
+your routing permits a stricter split.
 Existing server/location `limit_req` or `limit_conn` directives replace that
 directive family's inherited list: repeat all applicable limits there. HTTP/2
 and HTTP/3 count concurrent requests individually for connection limiting.
@@ -798,8 +881,8 @@ challenge or no-JS grant handed out, and `accepted` is a solution that minted a
 clearance. `$pow_gate_reason` supplies a bounded reason such
 as `disabled`, `trusted`, `allow`, `verified_range`, `verified_dns`, `verifier_unconfirmed`,
 `feed_stale`, `clearance`, `no_clearance`, `policy`, `pow`, `nojs`, `solver`, `invalid_key`,
-`invalid_submission`, `invalid_grant`, `body_too_large`, `replay`, `expired`, `issuer_unavailable`,
-or `redemption_unavailable`. Failures have distinct reasons so clock problems are
+`invalid_submission`, `invalid_grant`, `body_too_large`, `replay`, `expired`, `client_limit`,
+`unknown_endpoint`, `trap_not_followed`, `issuer_unavailable`, or `redemption_unavailable`. Failures have distinct reasons so clock problems are
 diagnosable: `challenge_expired` (a `/verify` whose challenge had expired on arrival),
 `bad_token`, `wrong_solution`, and `proof_skew` (valid clearance, but the proof
 timestamp is outside `pow_gate_proof_skew`; result `challenge` or, on `status`,
@@ -863,6 +946,7 @@ else, including an empty value, counts as 0. The sum is exposed as
 
 ```nginx
 map $pow_gate_score $pow_score_decision {
+    volatile;
     default        challenge;          # 10–19
     ~^-            allow;              # negative
     ~^\d$          challenge:js;       # 0–9
@@ -870,6 +954,13 @@ map $pow_gate_score $pow_score_decision {
     "~^\d{3,}$"    deny;               # 100 and above
 }
 ```
+
+`volatile` makes nginx evaluate the map again when an internal redirect
+(`try_files`, `error_page`, `X-Accel-Redirect`) enters a location with other
+weights; otherwise it keeps the first location's result for the whole request. The
+module sets this itself for every variable named directly in `pow_gate_decision`,
+`pow_gate_trusted`, `pow_gate_difficulty_scale` and `pow_gate_weights`. Maps that
+those build on need the parameter.
 
 Quote a regex that contains `{}`; nginx reads an unquoted brace as the start of
 a block. The directive inherits and a lower level replaces the whole list.
@@ -928,12 +1019,23 @@ itself:
 - the error log gets a `warn` line that nginx completes with the client
   address: `pow_gate honeypot hit, client: 203.0.113.9, server: …`.
 
+Only a client that followed the link is reported: one that sends no fetch
+metadata, as simple crawlers do, or a navigation from your own site. A browser
+that merely loaded the URL, because another website or a forum post embeds it as an
+image, gets the same `404` but no log line (`reason=trap_not_followed`). Browsers
+send fetch metadata only to HTTPS sites. On a plain-HTTP site such an embedded
+image still looks like a hit, so do not ban on this line there.
+
 A fail2ban filter for that line:
 
 ```ini
 [Definition]
-failregex = pow_gate honeypot hit, client: <HOST>,
+failregex = ^\s*\[warn\] \d+#\d+: \*\d+ pow_gate honeypot hit, client: <HOST>, server:
 ```
+
+Keep the filter anchored to the start of the line. nginx copies client headers such
+as `Referer` into other error messages, so a pattern that matches anywhere lets
+anyone have an address of their choice banned.
 
 Add `Disallow: /.pow/` to your `robots.txt` so that well-behaved crawlers never
 request it. The no-JS page carries no trap link, because text browsers show
@@ -981,7 +1083,9 @@ browsers. See [rules/README.md](../rules/README.md).
 Preview fetchers of chat apps and social networks cannot solve a challenge.
 [examples/link-previews.conf](../examples/link-previews.conf) admits them by
 User-Agent, checks the ones whose operator owns its network against the
-client's ASN, and rate-limits all of them per address.
+client's ASN, and rate-limits all of them per client network, plus the unverified
+ones as a whole. Its `limit_req` lines go into the gated location and replace
+those inherited from outer levels; the include says which to repeat.
 
 ## Optional ASN policy
 

@@ -35,12 +35,25 @@ http {
         location / {
             pow_gate          on;
             pow_gate_decision $pow_decision_with_previews;
-            limit_req         zone=pow_previews burst=6 nodelay;
+            limit_req         zone=pow_previews            burst=6  nodelay;
+            limit_req         zone=pow_previews_unverified burst=30 nodelay;
+            limit_req_dry_run off;
             proxy_pass http://backend;
         }
     }
 }
 ```
+
+Two things to know about these lines:
+
+- `limit_req` in a location **replaces** every `limit_req` inherited from `server`
+  or `http`, for all visitors. If you have such limits, repeat them here. For
+  `regular-traffic-limits.conf` those are
+  `limit_req zone=regular_dynamic burst=20 nodelay;` and
+  `limit_req zone=regular_assets burst=80 nodelay;`.
+- `limit_req_dry_run off;` keeps the limits on even if a dry run is configured
+  further up. Without it, `regular-traffic-limits.conf` as shipped would switch them
+  off, and anyone sending `Discordbot` could read the whole site.
 
 A recognised preview fetcher is allowed; every other request keeps the
 decision your own map gave it. A client that claims to be Meta's fetcher from
@@ -48,9 +61,12 @@ another network is not recognised and is challenged.
 
 ## 3. Understand the limit
 
-Admitted previews are limited to 12 requests per minute per address. Regular
-visitors are not counted. A real fetcher asks for a URL once; a scraper that
-borrows the User-Agent is cut off quickly unless it also rotates addresses.
+Admitted previews are limited to 12 requests per minute per client network (an IPv4
+address or an IPv6 /64), and all unverified ones together to 120 per minute.
+Regular visitors are not counted. A real fetcher asks for a URL once; a scraper that
+borrows the User-Agent is cut off quickly, and one with many addresses still shares
+the total. It can use that total up, though, and then real previews from Slack or
+Discord fail too.
 
 If that leak is not acceptable, delete the `unverified` line from the first map
 in the include. Slack, Discord and the phone-based apps then show no preview.

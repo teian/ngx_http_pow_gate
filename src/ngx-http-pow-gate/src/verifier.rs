@@ -24,6 +24,7 @@ use ngx::ffi::{
     ngx_command_t, ngx_conf_parse, ngx_conf_t, ngx_cycle_t, ngx_http_conf_ctx_t, ngx_http_module,
     ngx_pool_cleanup_add, ngx_str_t,
 };
+use pow_gate_core::context::AddressPolicy;
 use pow_gate_core::feeds::FeedSnapshot;
 use pow_gate_core::verdict_cache::{Lookup, VerdictCache};
 use std::collections::HashMap;
@@ -169,76 +170,103 @@ fn spawn_refresher(v: Arc<Verifier>) {
 const DNS_CACHE_ENTRIES: usize = 2048;
 const DNS_QUEUE_CAPACITY: usize = 64;
 const DNS_THREADS: usize = 2;
+const DNS_RENEWAL_THREADS: usize = 1;
 const DNS_STACK_BYTES: usize = 512 * 1024;
+
+/// The client network whose lookups in flight are counted together: whoever
+/// controls its reverse zone decides how long each of them takes.
+const DNS_GROUP: AddressPolicy = AddressPolicy {
+    ipv4_prefix: 24,
+    ipv6_prefix: 48,
+};
+
+/// First-time lookups and renewals have separate queues and threads. Anyone can
+/// ask for the former; only a crawler that DNS already confirmed gets the latter,
+/// so slow lookups of unknown addresses cannot let its verdict lapse.
+struct DnsPool {
+    lookups: Option<SyncSender<DnsJob>>,
+    renewals: Option<SyncSender<DnsJob>>,
+}
+
 struct DnsJob {
     verifier: Arc<Verifier>,
     ip: IpAddr,
     generation: u64,
 }
 
-fn dns_pool() -> Option<&'static SyncSender<DnsJob>> {
+fn dns_pool() -> &'static DnsPool {
     // Initialized lazily in a worker AFTER fork. Never create a thread per IP.
-    static POOL: OnceLock<Option<SyncSender<DnsJob>>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let (sender, receiver) = sync_channel::<DnsJob>(DNS_QUEUE_CAPACITY);
-        let receiver = Arc::new(Mutex::new(receiver));
-        let mut workers = 0;
-        for _ in 0..DNS_THREADS {
-            let receiver = receiver.clone();
-            if std::thread::Builder::new()
-                .name("pow-fcrdns".into())
-                .stack_size(DNS_STACK_BYTES)
-                .spawn(move || loop {
-                    let job = match receiver.lock() {
-                        Ok(rx) => match rx.recv() {
-                            Ok(job) => job,
-                            Err(_) => return,
-                        },
-                        Err(_) => return,
-                    };
-                    // The receiver lock is released before blocking resolver IO.
-                    let ok = fcrdns_confirm(job.ip, &job.verifier.fcrdns_suffixes);
-                    if let Ok(mut cache) = job.verifier.verdicts.lock() {
-                        cache.complete(&job.ip, job.generation, ok, Instant::now());
-                    };
-                })
-                .is_ok()
-            {
-                workers += 1;
-            }
-        }
-        if workers > 0 {
-            Some(sender)
-        } else {
-            None
-        }
+    static POOL: OnceLock<DnsPool> = OnceLock::new();
+    POOL.get_or_init(|| DnsPool {
+        lookups: dns_threads(DNS_THREADS),
+        renewals: dns_threads(DNS_RENEWAL_THREADS),
     })
-    .as_ref()
+}
+
+/// Start `count` resolver threads on one queue. `None` when none could start.
+fn dns_threads(count: usize) -> Option<SyncSender<DnsJob>> {
+    let (sender, receiver) = sync_channel::<DnsJob>(DNS_QUEUE_CAPACITY);
+    let receiver = Arc::new(Mutex::new(receiver));
+    let mut workers = 0;
+    for _ in 0..count {
+        let receiver = receiver.clone();
+        if std::thread::Builder::new()
+            .name("pow-fcrdns".into())
+            .stack_size(DNS_STACK_BYTES)
+            .spawn(move || loop {
+                let job = match receiver.lock() {
+                    Ok(rx) => match rx.recv() {
+                        Ok(job) => job,
+                        Err(_) => return,
+                    },
+                    Err(_) => return,
+                };
+                // The receiver lock is released before blocking resolver IO.
+                let ok = fcrdns_confirm(job.ip, &job.verifier.fcrdns_suffixes);
+                if let Ok(mut cache) = job.verifier.verdicts.lock() {
+                    cache.complete(&job.ip, job.generation, ok, Instant::now());
+                };
+            })
+            .is_ok()
+        {
+            workers += 1;
+        }
+    }
+    (workers > 0).then_some(sender)
 }
 
 fn fcrdns_cached(v: &Arc<Verifier>, ip: IpAddr) -> bool {
-    let generation = match v.verdicts.lock() {
-        Ok(mut cache) => match cache.begin(ip, Instant::now()) {
+    let group = DNS_GROUP.network(ip).unwrap_or(ip);
+    let (generation, confirmed) = match v.verdicts.lock() {
+        Ok(mut cache) => match cache.begin(ip, group, Instant::now()) {
             Lookup::Cached(verdict) => return verdict,
             Lookup::Full => return false,
-            Lookup::Start(id) => id,
+            Lookup::Renew(id) => (id, true),
+            Lookup::Start(id) => (id, false),
         },
         Err(_) => return false,
     };
-    let queued = dns_pool().is_some_and(|pool| {
-        pool.try_send(DnsJob {
-            verifier: v.clone(),
-            ip,
-            generation,
-        })
-        .is_ok()
+    let pool = dns_pool();
+    let queue = if confirmed {
+        &pool.renewals
+    } else {
+        &pool.lookups
+    };
+    let queued = queue.as_ref().is_some_and(|queue| {
+        queue
+            .try_send(DnsJob {
+                verifier: v.clone(),
+                ip,
+                generation,
+            })
+            .is_ok()
     });
     if !queued {
         if let Ok(mut cache) = v.verdicts.lock() {
             cache.cancel(&ip, generation);
         }
     }
-    false
+    confirmed
 }
 
 /// PTR(ip) ends in a suffix AND forward-resolves back to ip.

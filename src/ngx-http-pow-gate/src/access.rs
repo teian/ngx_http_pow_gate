@@ -4,7 +4,8 @@
 //! Decision order (first match wins):
 //!   0. internal `{endpoint}*` route → handled here (bypasses the gate; the
 //!      decision is still evaluated first so `/challenge` issues the
-//!      difficulty the decision demands)
+//!      difficulty the decision demands). The prefix belongs to the module: an
+//!      unknown route is a 404, never a request for the upstream
 //!   1. gate disabled            → DECLINED (pass straight to upstream)
 //!   2. trusted network (`geo`)  → DECLINED
 //!   3. decision == allow        → DECLINED
@@ -67,9 +68,9 @@ ngx::http_request_handler!(pow_gate_access, |request: &mut Request| {
     record(request, "challenge", "no_clearance", difficulty);
 
     // 0. internal endpoints (challenge / solver.js / verify / pass) bypass the gate.
-    let uri = unsafe { as_str(&(*raw).uri) };
-    if !cfg.endpoint.is_empty() && uri.starts_with(&cfg.endpoint) {
-        let suffix = &uri[cfg.endpoint.len()..];
+    // Compared as bytes: the decoded path is whatever the client percent-encoded.
+    let uri = unsafe { as_bytes(&(*raw).uri) };
+    if let Some(suffix) = uri.strip_prefix(cfg.endpoint.as_bytes()) {
         return route_internal(
             request,
             cfg,
@@ -77,8 +78,7 @@ ngx::http_request_handler!(pow_gate_access, |request: &mut Request| {
             required,
             difficulty_scale(request, location_conf.difficulty_scale),
             &location_conf.nojs_page_cache,
-        )
-        .unwrap_or(Status::NGX_DECLINED);
+        );
     }
 
     // 1. trusted network (native `geo`) => allow.
@@ -147,9 +147,9 @@ ngx::http_request_handler!(pow_gate_access, |request: &mut Request| {
     // after the solve, so capture it into the page first and let the solver
     // re-issue it — the body read is asynchronous, hence the separate path.
     if replay::should_capture(request, cfg) {
-        return replay::capture_then_challenge(request, &location_conf.page_cache);
+        return replay::capture_then_challenge(request);
     }
-    serve_challenge_page(request, &location_conf.page_cache)
+    serve_challenge_page(request, cfg, &location_conf.page_cache)
 });
 
 /// Register [`pow_gate_access`] on the ACCESS phase. Called from

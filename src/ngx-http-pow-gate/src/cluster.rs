@@ -1,6 +1,11 @@
 //! Optional Redis primary backend, driven exclusively by nginx socket events.
 //! A fixed connection budget, bounded queue, and one deadline per job include
 //! connect/write/read/queue time. No background thread touches a request pointer.
+//!
+//! The budget is shared by all clients of a worker, and a token stays valid for
+//! two minutes after it was spent. So a token this worker already knows to be
+//! spent or in flight is refused without asking Redis, one client network gets
+//! only a share of the budget, and connections are kept for the next job.
 use crate::{config::MainConf, redemption::Grant};
 use ngx::{
     core::{Status, NGX_CONF_ERROR, NGX_CONF_OK},
@@ -15,7 +20,7 @@ use std::{
     collections::VecDeque,
     ffi::{c_char, c_void},
     mem,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     ptr,
 };
 
@@ -32,7 +37,22 @@ struct Config {
     queue: usize,
     skew: i64,
 }
+/// Spent tokens a worker remembers. Direct-mapped: a newer one takes the slot, and
+/// forgetting one only costs a Redis round trip.
+const SPENT: usize = 1024;
+
+#[derive(Clone, Copy, Default)]
+struct Spent {
+    id: [u8; 32],
+    expires: i64,
+}
+
 struct Runtime {
+    /// Connections between two jobs, authenticated and with no reply pending.
+    idle: Vec<*mut ngx_connection_t>,
+    spent: Vec<Spent>,
+    /// The request [`redeem`] is starting a job for, while it does so.
+    redeeming: *mut ngx_http_request_t,
     config: Config,
     pending: VecDeque<*mut Job>,
     active: Vec<*mut Job>,
@@ -48,10 +68,16 @@ struct Job {
     peer: ngx_peer_connection_t,
     address: libc::sockaddr_storage,
     name: ngx_str_t,
+    /// The AUTH command, if one is needed, followed by the script call.
     output: Vec<u8>,
+    auth_length: usize,
     sent: usize,
     input: Vec<u8>,
     auth: bool,
+    /// The script's reply was read completely: the connection can be used again.
+    settled: bool,
+    id: [u8; 32],
+    client: u64,
     deadline: ngx_event_t,
     request: *mut ngx_http_request_t,
     cleanup: *mut ngx_http_cleanup_t,
@@ -220,6 +246,9 @@ pub unsafe fn activate(main: *mut MainConf, log: *mut ngx_log_t) {
     }
     let config = (&*(*main).cluster.cast::<Config>()).clone();
     let mut runtime = Box::new(Runtime {
+        idle: Vec::with_capacity(config.connections),
+        spent: vec![Spent::default(); SPENT],
+        redeeming: ptr::null_mut(),
         pending: VecDeque::with_capacity(config.queue),
         active: Vec::with_capacity(config.connections),
         config,
@@ -266,22 +295,40 @@ unsafe extern "C" fn poll(_: *mut ngx_event_t) {
     }
     if !(*RUNTIME).health_busy && !(*RUNTIME).fenced {
         (*RUNTIME).health_busy = true;
-        let job = make_job(ptr::null_mut(), None, "", 0, true);
+        let job = make_job(ptr::null_mut(), None, "", 0, 0, true);
         connect(job);
     }
     ngx_add_timer(&raw mut (*RUNTIME).poll, 1000);
 }
 
+/// Slot of a token in the spent cache.
+fn spent_slot(id: &[u8; 32]) -> usize {
+    u64::from_be_bytes(id[..8].try_into().unwrap()) as usize % SPENT
+}
+
 /// Called only after all cryptographic checks. Takes responsibility for finalizing
 /// this request, including on timeout, disconnect, queue exhaustion or OOM.
-pub fn redeem(r: &mut Request, token: &str, expires: i64, grant: Grant) -> Status {
+pub fn redeem(r: &mut Request, ip: IpAddr, token: &str, expires: i64, grant: Grant) -> Status {
     unsafe {
         if !available() {
             return crate::redemption::finish(r, Outcome::Full, grant);
         }
-        if (*RUNTIME).active.len() >= (*RUNTIME).config.connections
-            && (*RUNTIME).pending.len() >= (*RUNTIME).config.queue
-        {
+        let id = pow_gate_core::redemption::id(token);
+        let client = pow_gate_core::redemption::client_tag(&(*RUNTIME).config.issuer, ip);
+        let known = (&(*RUNTIME).spent)[spent_slot(&id)];
+        let (mut in_flight, mut of_client) = (false, 0);
+        for &job in (*RUNTIME).active.iter().chain((*RUNTIME).pending.iter()) {
+            in_flight |= (*job).id == id;
+            of_client += usize::from((*job).client == client);
+        }
+        if in_flight || (known.id == id && known.expires > crate::runtime::now()) {
+            return crate::redemption::finish(r, Outcome::Reused, grant);
+        }
+        let (connections, queue) = ((*RUNTIME).config.connections, (*RUNTIME).config.queue);
+        if of_client >= ((connections + queue) / 4).max(1) {
+            return crate::redemption::finish(r, Outcome::Limited, grant);
+        }
+        if (*RUNTIME).active.len() >= connections && (*RUNTIME).pending.len() >= queue {
             return crate::redemption::finish(r, Outcome::Full, grant);
         }
         let raw = r as *mut Request as *mut ngx_http_request_t;
@@ -289,7 +336,7 @@ pub fn redeem(r: &mut Request, token: &str, expires: i64, grant: Grant) -> Statu
         if cleanup.is_null() {
             return crate::redemption::finish(r, Outcome::Full, grant);
         }
-        let job = make_job(raw, Some(grant), token, expires, false);
+        let job = make_job(raw, Some(grant), token, client, expires, false);
         (*job).cleanup = cleanup;
         (*cleanup).data = job.cast();
         (*cleanup).handler = Some(aborted);
@@ -299,9 +346,11 @@ pub fn redeem(r: &mut Request, token: &str, expires: i64, grant: Grant) -> Statu
             &raw mut (*job).deadline,
             (*RUNTIME).config.timeout as ngx_msec_t,
         );
-        if (*RUNTIME).active.len() < (*RUNTIME).config.connections {
+        if (*RUNTIME).active.len() < connections {
             (*RUNTIME).active.push(job);
+            (*RUNTIME).redeeming = raw;
             connect(job);
+            (*RUNTIME).redeeming = ptr::null_mut();
         } else {
             (*RUNTIME).pending.push_back(job);
         }
@@ -313,6 +362,7 @@ unsafe fn make_job(
     request: *mut ngx_http_request_t,
     grant: Option<Grant>,
     token: &str,
+    client: u64,
     expires: i64,
     health: bool,
 ) -> *mut Job {
@@ -328,6 +378,7 @@ unsafe fn make_job(
         parts.push(&config.password);
         output.extend(redis::command(&parts));
     }
+    let auth_length = output.len();
     if health {
         output.extend(redis::command(&[
             b"EVAL",
@@ -356,9 +407,13 @@ unsafe fn make_job(
         address: mem::zeroed(),
         name: mem::zeroed(),
         output,
+        auth_length,
         sent: 0,
         input: Vec::with_capacity(1024),
         auth,
+        settled: false,
+        id: pow_gate_core::redemption::id(token),
+        client,
         deadline: mem::zeroed(),
         request,
         cleanup: ptr::null_mut(),
@@ -408,6 +463,18 @@ unsafe fn connect(job: *mut Job) {
             (*RUNTIME).config.timeout as ngx_msec_t,
         );
     }
+    let connection = take_idle();
+    if !connection.is_null() {
+        // Authenticated by the job that opened it.
+        (*job).auth = false;
+        (*job).sent = (*job).auth_length;
+        (*job).peer.connection = connection;
+        (*connection).data = job.cast();
+        (*(*connection).write).handler = Some(write);
+        (*(*connection).read).handler = Some(read);
+        ngx_post_event((*connection).write, &raw mut ngx_posted_next_events);
+        return;
+    }
     let rc = ngx_event_connect_peer(&raw mut (*job).peer);
     let connection = (*job).peer.connection;
     if connection.is_null() {
@@ -426,6 +493,59 @@ unsafe fn connect(job: *mut Job) {
     if rc == Status::NGX_OK.0 {
         ngx_post_event((*connection).write, &raw mut ngx_posted_next_events);
     }
+}
+/// Does the peer still hold this idle connection open, with nothing to say?
+unsafe fn is_quiet(connection: *mut ngx_connection_t) -> bool {
+    let mut byte = 0u8;
+    let n = libc::recv(
+        (*connection).fd,
+        (&raw mut byte).cast(),
+        1,
+        libc::MSG_PEEK | libc::MSG_DONTWAIT,
+    );
+    n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+}
+
+unsafe fn take_idle() -> *mut ngx_connection_t {
+    while let Some(connection) = (*RUNTIME).idle.pop() {
+        if is_quiet(connection) {
+            (*connection).set_idle(0);
+            return connection;
+        }
+        ngx_close_connection(connection);
+    }
+    ptr::null_mut()
+}
+
+/// Keep a finished job's connection for the next one, or close it.
+unsafe fn park(connection: *mut ngx_connection_t) {
+    let exiting = ngx_exiting != 0 || ngx_quit != 0 || ngx_terminate != 0;
+    if exiting || (*RUNTIME).idle.len() >= (*RUNTIME).config.connections {
+        ngx_close_connection(connection);
+        return;
+    }
+    (*connection).data = ptr::null_mut();
+    (*(*connection).write).handler = Some(idle_write);
+    (*(*connection).read).handler = Some(idle_read);
+    if ngx_handle_read_event((*connection).read, 0) != Status::NGX_OK.0 {
+        ngx_close_connection(connection);
+        return;
+    }
+    // A worker that shuts down closes idle connections through their read handler.
+    (*connection).set_idle(1);
+    (*RUNTIME).idle.push(connection);
+}
+unsafe extern "C" fn idle_write(_: *mut ngx_event_t) {}
+unsafe extern "C" fn idle_read(event: *mut ngx_event_t) {
+    let connection = (*event).data.cast::<ngx_connection_t>();
+    if (*connection).close() == 0 && is_quiet(connection) {
+        (*event).set_ready(0);
+        if ngx_handle_read_event(event, 0) == Status::NGX_OK.0 {
+            return;
+        }
+    }
+    (*RUNTIME).idle.retain(|&c| c != connection);
+    ngx_close_connection(connection);
 }
 unsafe extern "C" fn write(event: *mut ngx_event_t) {
     let connection = (*event).data.cast::<ngx_connection_t>();
@@ -492,6 +612,7 @@ unsafe extern "C" fn read(event: *mut ngx_event_t) {
                         (*job).auth = false;
                         continue;
                     }
+                    (*job).settled = matches!(reply, Reply::Integer(_)) && (*job).input.is_empty();
                     let (outcome, fenced) = match reply {
                         Reply::Integer(1) => (Outcome::Accepted, false),
                         Reply::Integer(0) => (Outcome::Reused, false),
@@ -525,7 +646,11 @@ unsafe fn complete(job: *mut Job, mut outcome: Outcome, fenced: bool) {
         ngx_del_timer(&raw mut (*job).deadline);
     }
     if !(*job).peer.connection.is_null() {
-        ngx_close_connection((*job).peer.connection);
+        if (*job).settled {
+            park((*job).peer.connection);
+        } else {
+            ngx_close_connection((*job).peer.connection);
+        }
         (*job).peer.connection = ptr::null_mut();
     }
     if !(*job).cleanup.is_null() {
@@ -544,6 +669,13 @@ unsafe fn complete(job: *mut Job, mut outcome: Outcome, fenced: bool) {
     } else {
         (*RUNTIME).active.retain(|&p| p != job);
         (*RUNTIME).pending.retain(|&p| p != job);
+        if matches!(outcome, Outcome::Accepted | Outcome::Reused) {
+            let slot = spent_slot(&(*job).id);
+            (&mut (*RUNTIME).spent)[slot] = Spent {
+                id: (*job).id,
+                expires: (*job).expires,
+            };
+        }
         // A late successful Redis reply cannot mint an already expired token.
         if outcome == Outcome::Accepted && crate::runtime::now() >= (*job).expires {
             outcome = Outcome::Expired;
@@ -567,7 +699,17 @@ unsafe fn complete(job: *mut Job, mut outcome: Outcome, fenced: bool) {
     }
     if !request.is_null() {
         if let Some(grant) = grant {
+            let connection = (*request).connection;
+            let starting = request == (*RUNTIME).redeeming;
             crate::redemption::finish(Request::from_ngx_http_request(request), outcome, grant);
+            // Finalizing a request whose client is gone only *posts* its
+            // termination. nginx runs posted requests after its own events; this
+            // is a Redis socket's or a timer's, and the client connection may
+            // never see another, so without this it would stay open for good.
+            // While `redeem` is still running, its caller does this.
+            if !starting {
+                ngx_http_run_posted_requests(connection);
+            }
         }
     }
 }

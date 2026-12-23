@@ -1,6 +1,9 @@
 //! Captured-request (POST replay) tests. Own test crate; public API only.
 
-use pow_gate_core::replay::{inject, method_replayable, Captured, SCRIPT_ID};
+use pow_gate_core::replay::{
+    cross_site_tag, from_same_origin, inject, insertion_point, method_replayable, Captured,
+    CROSS_SITE_ID, SCRIPT_ID,
+};
 
 fn payload_of(method: &str, url: &str, ct: &str, body: &[u8]) -> String {
     Captured::new(method, url, ct, body)
@@ -120,4 +123,86 @@ fn page_without_a_body_tag_still_gets_the_payload() {
     let out = String::from_utf8(inject(b"just text", &tag)).unwrap();
     assert!(out.starts_with("just text"));
     assert!(out.contains(&format!("id=\"{SCRIPT_ID}\"")));
+}
+
+#[test]
+fn fetch_metadata_decides_whether_a_request_is_the_sites_own() {
+    let host = Some("site.example");
+    let own = Some("https://site.example");
+    let foreign = Some("https://evil.example");
+    let from = |site, origin| from_same_origin(Some(site), origin, host, true);
+    assert!(from("same-origin", own));
+    // `Referrer-Policy: no-referrer` turns a same-origin form's Origin to null.
+    assert!(from("same-origin", Some("null")));
+    for origin in [own, foreign, None] {
+        assert!(!from("cross-site", origin));
+        assert!(!from("same-site", origin));
+        assert!(!from("unknown-value", origin));
+    }
+    assert!(from("none", None));
+    assert!(from("none", own));
+    assert!(!from("none", foreign));
+    assert!(!from("none", Some("null")));
+}
+
+#[test]
+fn without_fetch_metadata_the_origin_has_to_match_the_host() {
+    let own = |origin, host, tls| from_same_origin(None, Some(origin), Some(host), tls);
+    assert!(own("https://site.example", "site.example", true));
+    assert!(own("https://Site.Example", "site.example:443", true));
+    assert!(own("https://site.example:8443", "site.example:8443", true));
+    assert!(own("http://site.example", "site.example:80", false));
+    // TLS may have ended at a proxy in front of nginx.
+    assert!(own("https://site.example", "site.example", false));
+    assert!(own(
+        "http://[2001:db8::1]:8080",
+        "[2001:db8::1]:8080",
+        false
+    ));
+
+    assert!(!own("http://site.example", "site.example", true));
+    assert!(!own("https://site.example:8443", "site.example", true));
+    assert!(!own("https://evil.example", "site.example", true));
+    assert!(!own(
+        "https://site.example.evil.example",
+        "site.example",
+        true
+    ));
+    for junk in ["null", "", "site.example", "://site.example", "file://"] {
+        assert!(!own(junk, "site.example", false), "{junk:?}");
+    }
+    assert!(!own("https://", "", false));
+    assert!(!from_same_origin(None, None, Some("site.example"), true));
+    assert!(!from_same_origin(
+        None,
+        Some("https://site.example"),
+        None,
+        true
+    ));
+}
+
+#[test]
+fn the_page_can_be_sent_around_the_tag() {
+    for page in [&b"<html><body>x</body></html>"[..], b"no body element"] {
+        let at = insertion_point(page);
+        let around = [&page[..at], b"TAG", &page[at..]].concat();
+        assert_eq!(around, inject(page, "TAG"));
+    }
+}
+
+#[test]
+fn a_foreign_request_is_marked_with_its_method_and_cookies() {
+    let parse = |tag: &str| -> serde_json::Value {
+        let start = tag.find('>').unwrap() + 1;
+        assert!(tag.contains(&format!("id=\"{CROSS_SITE_ID}\"")));
+        serde_json::from_str(&tag[start..tag.rfind("</script>").unwrap()]).unwrap()
+    };
+    let marked = parse(&cross_site_tag("GET", Some(&["aa".into(), "bb".into()])));
+    assert_eq!(marked["method"], "GET");
+    assert_eq!(marked["cookies"], "aa,bb");
+    // Arrived without cookies: still to be compared, so not the same as absent.
+    assert_eq!(parse(&cross_site_tag("GET", Some(&[])))["cookies"], "");
+    assert!(parse(&cross_site_tag("POST", None))
+        .get("cookies")
+        .is_none());
 }

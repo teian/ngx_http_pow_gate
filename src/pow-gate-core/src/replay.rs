@@ -23,6 +23,16 @@
 //! real form submit for form-encoded bodies, so redirects and rendering keep
 //! their native semantics; via `fetch` otherwise). Request-body replay itself keeps no server-side state.
 //!
+//! ## Only requests the site itself sent
+//!
+//! The solver re-issues the request from a page on the protected origin, so the
+//! repeat is a same-origin request: it carries `SameSite` cookies the browser
+//! withheld from the original, and the site's own `Origin`. Doing that for a
+//! form another website submitted would turn every cross-site request into a
+//! same-origin one and defeat the application's CSRF defences. Only requests
+//! that already came from the protected origin are captured
+//! ([`from_same_origin`]); anything else gets the plain challenge page.
+//!
 //! ## Why it needs no signature
 //!
 //! Unlike the clearance and no-JS tokens, this payload is not authenticated and
@@ -73,6 +83,55 @@ pub fn method_replayable(method: &str) -> bool {
             .any(|m| m.eq_ignore_ascii_case(method))
 }
 
+/// Did the protected origin itself send this request?
+///
+/// `Sec-Fetch-Site` decides when the browser sends it: `same-origin` is enough.
+/// `none` (no initiating site, e.g. a reload) is accepted unless an `Origin`
+/// names somebody else. Without fetch metadata — an old browser, or a site on
+/// plain HTTP — the `Origin` header has to match the request's own host; a
+/// missing or opaque (`null`) one counts as foreign.
+///
+/// `host` is the request's `Host` value. `tls` says that nginx itself terminated
+/// TLS: then an `http://` origin is a different one. Without it the scheme is
+/// not compared, because a proxy in front may have terminated TLS.
+pub fn from_same_origin(
+    fetch_site: Option<&str>,
+    origin: Option<&str>,
+    host: Option<&str>,
+    tls: bool,
+) -> bool {
+    let matches = |origin: &str| host.is_some_and(|host| origin_is(origin, host, tls));
+    match fetch_site.map(str::trim) {
+        Some(site) if site.eq_ignore_ascii_case("same-origin") => true,
+        Some(site) if site.eq_ignore_ascii_case("none") => origin.is_none_or(matches),
+        Some(_) => false,
+        None => origin.is_some_and(matches),
+    }
+}
+
+/// Is `origin` (`scheme://host[:port]`) the origin of a request to `host`?
+fn origin_is(origin: &str, host: &str, tls: bool) -> bool {
+    let Some((scheme, authority)) = origin.trim().split_once("://") else {
+        return false; // "null", empty, malformed
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        ":443"
+    } else if scheme.eq_ignore_ascii_case("http") && !tls {
+        ":80"
+    } else {
+        return false;
+    };
+    let bare = |authority: &str| {
+        let authority = authority.trim();
+        authority
+            .strip_suffix(default_port)
+            .unwrap_or(authority)
+            .to_ascii_lowercase()
+    };
+    let host = bare(host);
+    !host.is_empty() && bare(authority) == host
+}
+
 /// A request captured at the gate, ready to be handed to the challenge page.
 pub struct Captured<'a> {
     method: &'a str,
@@ -119,17 +178,42 @@ impl<'a> Captured<'a> {
     }
 }
 
+/// `id` of the block that marks a page answering a cross-site request.
+pub const CROSS_SITE_ID: &str = "pow-cross-site";
+
+/// The block that tells the solver another website started this request, so that
+/// reloading would turn it into a same-site one. Carries the request's method (a
+/// reload would repeat a `POST`) and, when the visitor is to be asked before
+/// withheld cookies are sent, the digests of the cookies the request came with
+/// ([`crate::cookie::name_digests`]).
+pub fn cross_site_tag(method: &str, cookies: Option<&[String]>) -> String {
+    let mut json = serde_json::json!({ "method": method });
+    if let Some(cookies) = cookies {
+        json["cookies"] = cookies.join(",").into();
+    }
+    format!(
+        "<script id=\"{CROSS_SITE_ID}\" type=\"application/json\">{}</script>\n",
+        escape_markup(&json.to_string())
+    )
+}
+
 /// Insert `tag` into `page` just before the last `</body>` (case-insensitive),
 /// or append it when the page has no body element. Deliberately additive: the
 /// challenge page is operator-overridable, so a custom page keeps working
 /// without carrying a placeholder for this.
 pub fn inject(page: &[u8], tag: &str) -> Vec<u8> {
-    let at = rfind_ci(page, b"</body>").unwrap_or(page.len());
+    let at = insertion_point(page);
     let mut out = Vec::with_capacity(page.len() + tag.len());
     out.extend_from_slice(&page[..at]);
     out.extend_from_slice(tag.as_bytes());
     out.extend_from_slice(&page[at..]);
     out
+}
+
+/// Where [`inject`] puts its tag. Lets a caller send the shared page around the
+/// tag instead of copying all of it for one request.
+pub fn insertion_point(page: &[u8]) -> usize {
+    rfind_ci(page, b"</body>").unwrap_or(page.len())
 }
 
 /// Last case-insensitive occurrence of `needle` in `haystack`.

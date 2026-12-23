@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::LocationConf;
-use crate::response::{as_bytes, as_str};
+use crate::response::{as_bytes, as_str, text};
 
 /// Minimum accepted HMAC key length, in bytes. A shorter (or empty/unreadable)
 /// key is rejected at config time and fails closed at runtime — it is never used
@@ -44,6 +44,9 @@ pub struct Cfg {
     /// Largest body captured for that replay; anything above is not read at all
     /// (`pow_gate_replay_max_body`).
     pub replay_max_body: usize,
+    /// Ask before reloading a page another website led to, when that would send
+    /// cookies the browser had withheld (`pow_gate_confirm_cross_site`).
+    pub confirm_cross_site: bool,
     pub endpoint: String,
     pub cookie: CookieConfig,
 }
@@ -133,6 +136,7 @@ fn build_cfg(lc: &LocationConf) -> Cfg {
             require_proof: lc.require_proof != 0,
             replay: lc.replay != 0,
             replay_max_body: lc.replay_max_body,
+            confirm_cross_site: lc.confirm_cross_site != 0,
             endpoint: as_str(&lc.endpoint).to_string(),
             cookie: CookieConfig {
                 name: nonempty(as_str(&lc.cookie_effective_name), "pow_clearance"),
@@ -233,6 +237,38 @@ pub fn cookie<'a>(r: &'a Request, name: &str) -> Option<Cow<'a, str>> {
     None
 }
 
+/// Digests of the names of the cookies this request carries, without the
+/// clearance itself ([`pow_gate_core::cookie::name_digests`]).
+pub fn cookie_digests(r: &Request, clearance: &str) -> Vec<String> {
+    let raw = r as *const Request as *const ngx_http_request_t;
+    let mut entry = unsafe { (*raw).headers_in.cookie };
+    let headers = std::iter::from_fn(|| {
+        // SAFETY: parsed request headers, alive for the whole handler call.
+        let header = unsafe { entry.as_ref() }?;
+        entry = header.next;
+        Some(unsafe { as_bytes(&header.value) })
+    });
+    pow_gate_core::cookie::name_digests(headers, clearance)
+}
+
+/// Did another website start this request? Known only from browsers that send
+/// fetch metadata, which all current ones do over HTTPS.
+pub fn is_cross_site(r: &Request) -> bool {
+    header(r, "sec-fetch-site").is_some_and(|site| site.eq_ignore_ascii_case("cross-site"))
+}
+
+/// Did the protected origin itself send this request? See
+/// [`pow_gate_core::replay::from_same_origin`].
+pub fn is_same_origin(r: &Request) -> bool {
+    let tls = unsafe { !(*r.connection()).ssl.is_null() };
+    pow_gate_core::replay::from_same_origin(
+        header(r, "sec-fetch-site").as_deref(),
+        header(r, "origin").as_deref(),
+        header(r, "host").as_deref(),
+        tls,
+    )
+}
+
 /// The request's `User-Agent`, empty when absent. Read through nginx's own
 /// pointer to the parsed header instead of a scan.
 pub fn user_agent(r: &Request) -> Cow<'_, str> {
@@ -319,10 +355,17 @@ const libc_af_inet: i32 = 2;
 #[allow(non_upper_case_globals)]
 const libc_af_inet6: i32 = 10;
 
-/// The request method (e.g. `"GET"`) and path (URI), for the proof message.
-pub fn method_and_path(r: &Request) -> (&str, &str) {
+/// The request method, verbatim (nginx accepts only letters, `_` and `-`).
+pub fn method(r: &Request) -> &str {
     let raw = r as *const Request as *const ngx_http_request_t;
-    unsafe { (as_str(&(*raw).method_name), as_str(&(*raw).uri)) }
+    unsafe { as_str(&(*raw).method_name) }
+}
+
+/// The decoded request path, for the proof message. `None` when it is not
+/// UTF-8: no client can sign that as text.
+pub fn path(r: &Request) -> Option<&str> {
+    let raw = r as *const Request as *const ngx_http_request_t;
+    unsafe { text(&(*raw).uri) }
 }
 
 /// The declared request-body length, or `None` when there is none or nginx does
@@ -337,29 +380,20 @@ pub unsafe fn content_length(r: *mut ngx_http_request_t) -> Option<usize> {
     }
 }
 
-/// Collect the client request body into a `Vec`, reconstructed in order from the
-/// `rb->bufs` chain. Handles both the in-memory case and a body that nginx
-/// buffered to a temp file (in-file bufs are read back off disk). Returns `None`
-/// only if the body is absent or a temp-file segment can't be read.
+/// Collect at most `limit` bytes of the client request body, reconstructed in
+/// order from the `rb->bufs` chain. Handles both the in-memory case and a body
+/// that nginx buffered to a temp file (in-file bufs are read back off disk). The
+/// bound keeps a chunked body from growing a worker's buffer. Returns `None` when
+/// the body is absent, larger, or a temp-file segment can't be read.
 ///
 /// # Safety
 /// `r` must be live with its body already read.
-pub unsafe fn request_body(r: *mut ngx_http_request_t) -> Option<Vec<u8>> {
-    request_body_limited(r, usize::MAX)
-}
-
-/// Collect at most `limit` bytes, including temp-file-backed segments. Used by
-/// verification so large/chunked JSON cannot grow a worker's parsing buffer.
 pub unsafe fn request_body_limited(r: *mut ngx_http_request_t, limit: usize) -> Option<Vec<u8>> {
     let rb = (*r).request_body;
     if rb.is_null() {
         return None;
     }
-    let mut out = Vec::with_capacity(if limit == usize::MAX {
-        0
-    } else {
-        limit.min(8192)
-    });
+    let mut out = Vec::with_capacity(limit.min(8192));
     let mut cl = (*rb).bufs;
     while !cl.is_null() {
         let b = (*cl).buf;
@@ -445,9 +479,10 @@ pub fn client_context(r: &Request, cfg: &Cfg) -> Option<pow_gate_core::context::
     let issuer = crate::redemption::issuer()?;
     let ip = client_ip(r)?;
     let raw = r as *const Request as *mut ngx_http_request_t;
-    let scope = cfg
-        .scope
-        .for_host(unsafe { as_str(&(*raw).headers_in.server) })?;
+    // Checked: `for_host` walks this as characters, and older nginx releases let
+    // any byte through in Host.
+    let host = unsafe { text(&(*raw).headers_in.server) }?;
+    let scope = cfg.scope.for_host(host)?;
     pow_gate_core::context::binding_fixed(
         &cfg.authenticator,
         ip,

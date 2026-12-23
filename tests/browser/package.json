@@ -2,6 +2,6 @@
   "name": "pow-gate-browser-tests",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node resilience.mjs" },
+  "scripts": { "test": "node resilience.mjs && node cross-site.mjs" },
   "devDependencies": { "playwright": "1.65.1" }
 }

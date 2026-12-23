@@ -56,6 +56,7 @@ pub fn pass(r: &mut Request, cfg: &Cfg, nojs_template: &ngx_str_t, required: Ass
                 difficulty: 0,
                 kind: "nojs",
                 lifetime: nojs::NOJS_GRACE,
+                cheap: true,
             };
             crate::redemption::redeem(r, &token, expires, grant)
         }
@@ -70,17 +71,10 @@ pub fn pass(r: &mut Request, cfg: &Cfg, nojs_template: &ngx_str_t, required: Ass
             r,
             HTTPStatus::MOVED_TEMPORARILY,
             "text/html; charset=utf-8",
-            redirect_body("/").as_bytes(),
+            crate::redemption::redirect_body("/").as_bytes(),
             &[("Location", "/"), ("Cache-Control", "no-store")],
         ),
     }
-}
-
-/// Minimal 302 body: a link for agents that don't follow redirects. `path`
-/// comes out of a verified grant (or is the literal `/`), already sanitized
-/// against markup/header injection by `pow_gate_core::nojs`.
-fn redirect_body(path: &str) -> String {
-    format!("<html><body><a href=\"{path}\">Continue</a></body></html>\n")
 }
 
 /// Value of `name` in the request's query string (no percent-decoding — grant

@@ -1,6 +1,14 @@
 //! One fixed 2 MiB nginx shared-memory zone, shared across workers and reused
 //! on graceful reload. No per-worker hash maps, heap growth or background GC.
 //!
+//! ## Shares
+//!
+//! A live entry is never evicted, so a full ledger refuses every new visitor.
+//! Two rules keep one party from filling it. Each client network may redeem only
+//! `pow_gate_client_redemptions` times per token lifetime, and redemptions that
+//! cost the client next to nothing (no-JS grants, `challenge:js`) have a table of
+//! their own, so that whoever farms them cannot lock out visitors who did the work.
+//!
 //! ## Surviving a full restart (`pow_gate_state_file`)
 //!
 //! Clearances are bound to the store's random `issuer`, so a fresh zone with a
@@ -15,9 +23,17 @@
 use std::{ffi::c_void, mem::size_of, ptr};
 
 use ngx::{core::Status, ffi::*, ngx_string};
-use pow_gate_core::redemption::{self, Entry, Outcome};
+use pow_gate_core::redemption::{self, Client, Entry, Outcome, Quota};
 
 const CAPACITY: usize = 32_768;
+const CHEAP_CAPACITY: usize = 16_384;
+const QUOTAS: usize = 32_768;
+/// Below this many expected hashes a challenge counts as free: a millisecond of
+/// one core buys several.
+const CHEAP_DIFFICULTY: u64 = 1000;
+/// Default of `pow_gate_client_redemptions`: 1/64 of the ledger, and still four
+/// new visitors per second behind one shared address.
+pub const DEFAULT_CLIENT_REDEMPTIONS: usize = 512;
 const ZONE_BYTES: usize = 2 * 1024 * 1024;
 
 #[repr(C)]
@@ -28,7 +44,18 @@ struct State {
     /// issued at or before this second are refused.
     floor: i64,
     entries: [Entry; CAPACITY],
+    cheap: [Entry; CHEAP_CAPACITY],
+    quotas: [Quota; QUOTAS],
 }
+
+/// A token's price decides its table. It is part of the authenticated token, so
+/// one token always lands in the same table.
+pub fn is_cheap(difficulty: u64) -> bool {
+    difficulty < CHEAP_DIFFICULTY
+}
+
+/// `pow_gate_client_redemptions` of the active configuration.
+static mut CLIENT_LIMIT: u32 = 0;
 
 // Activated from the worker's configuration cycle after fork. Parsing a failed
 // reload must never leave a respawned worker pointing into a discarded cycle.
@@ -99,7 +126,7 @@ pub unsafe fn configure(cf: *mut ngx_conf_t) -> ngx_int_t {
     }
     let state_file = crate::response::as_str(&(*main).state_file);
     STATE_FILE = (!state_file.is_empty()).then(|| state_file.to_owned());
-    let mut name = ngx_string!("pow_gate_redemptions_v2");
+    let mut name = ngx_string!("pow_gate_redemptions_v3");
     let zone = ngx_shared_memory_add(
         cf,
         &mut name,
@@ -129,6 +156,10 @@ pub unsafe fn activate(cycle: *mut ngx_cycle_t) -> bool {
     crate::cluster::activate(main, (*cycle).log);
     crate::metrics::activate(main);
     ZONE = (*main).redemption_zone;
+    CLIENT_LIMIT = match (*main).client_redemptions {
+        ngx_uint_t::MAX => DEFAULT_CLIENT_REDEMPTIONS as u32, // not configured
+        limit => u32::try_from(limit).unwrap_or(u32::MAX),
+    };
     if crate::cluster::enabled() {
         return true;
     }
@@ -198,9 +229,18 @@ pub fn issuer() -> Option<[u8; 32]> {
     }
 }
 
-pub fn consume(token: &str, expires: i64, lifetime: i64) -> Outcome {
-    // Hash outside the shared critical section. Work is bounded to 64 probes.
+fn consume(ip: std::net::IpAddr, token: &str, expires: i64, grant: &Grant) -> Outcome {
+    let Some(issuer) = issuer() else {
+        return Outcome::Full;
+    };
+    // Hash outside the shared critical section. Work is bounded to 64 probes
+    // per table.
     let id = redemption::id(token);
+    let client = Client {
+        tag: redemption::client_tag(&issuer, ip),
+        limit: unsafe { CLIENT_LIMIT },
+        window: grant.lifetime,
+    };
     unsafe {
         if ZONE.is_null() || (*ZONE).data.is_null() {
             return Outcome::Full;
@@ -217,10 +257,15 @@ pub fn consume(token: &str, expires: i64, lifetime: i64) -> Outcome {
         // Issued before this store existed: the ledger that could have seen
         // it redeemed is gone, so it is refused (see the module docs).
         let floor = (*state).floor;
-        let result = if floor != 0 && expires - lifetime <= floor {
+        let result = if floor != 0 && expires - grant.lifetime <= floor {
             Outcome::Expired
         } else {
-            redemption::consume(&mut (*state).entries, id, expires, now)
+            let entries: &mut [Entry] = if grant.cheap {
+                &mut (*state).cheap
+            } else {
+                &mut (*state).entries
+            };
+            redemption::consume_for(entries, &mut (*state).quotas, client, id, expires, now)
         };
         ngx_shmtx_unlock(&mut (*pool).mutex);
         result
@@ -235,14 +280,25 @@ pub struct Grant {
     pub kind: &'static str,
     /// Seconds between issuance and `expires` of the redeemed token.
     pub lifetime: i64,
+    /// Earning the token cost next to nothing; see [`is_cheap`].
+    pub cheap: bool,
 }
 
 pub fn redeem(r: &mut ngx::http::Request, token: &str, expires: i64, grant: Grant) -> Status {
+    let Some(ip) = crate::runtime::client_ip(r) else {
+        return finish(r, Outcome::Full, grant);
+    };
     if crate::cluster::enabled() {
-        crate::cluster::redeem(r, token, expires, grant)
+        crate::cluster::redeem(r, ip, token, expires, grant)
     } else {
-        finish(r, consume(token, expires, grant.lifetime), grant)
+        finish(r, consume(ip, token, expires, &grant), grant)
     }
+}
+
+/// Body of a redirect: a link for agents that do not follow `Location`.
+pub fn redirect_body(path: &str) -> String {
+    let path = pow_gate_core::uri::escape_attribute(path);
+    format!("<html><body><a href=\"{path}\">Continue</a></body></html>\n")
 }
 
 pub fn finish(r: &mut ngx::http::Request, outcome: Outcome, grant: Grant) -> Status {
@@ -252,12 +308,11 @@ pub fn finish(r: &mut ngx::http::Request, outcome: Outcome, grant: Grant) -> Sta
         Outcome::Accepted => {
             record(r, "accepted", grant.kind, grant.difficulty);
             if let Some(path) = grant.redirect {
-                let body = format!("<html><body><a href=\"{path}\">Continue</a></body></html>\n");
                 send_and_finish_with_headers(
                     r,
                     HTTPStatus::MOVED_TEMPORARILY,
                     "text/html; charset=utf-8",
-                    body.as_bytes(),
+                    redirect_body(&path).as_bytes(),
                     &[("Location", &path), ("Set-Cookie", &grant.cookie)],
                 )
             } else {
@@ -274,6 +329,7 @@ pub fn finish(r: &mut ngx::http::Request, outcome: Outcome, grant: Grant) -> Sta
             let (status, result, reason) = match other {
                 Outcome::Reused => (HTTPStatus::CONFLICT, "rejected", "replay"),
                 Outcome::Expired => (HTTPStatus::BAD_REQUEST, "rejected", "expired"),
+                Outcome::Limited => (HTTPStatus::TOO_MANY_REQUESTS, "rejected", "client_limit"),
                 _ => (
                     HTTPStatus::SERVICE_UNAVAILABLE,
                     "error",

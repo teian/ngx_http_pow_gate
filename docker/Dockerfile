@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-#
 # Multi-stage build + test pipeline for the PoW gate. Each stage is a checkpoint
 # you can build on its own (`docker build --target <stage>`), so CI and local runs
 # share exactly the same steps. See ../docs/testing.md.
@@ -19,6 +17,11 @@
 # nginx source tarball by SHA256, so each .so is byte-identical given the same
 # Cargo.lock + toolchain. Update a digest with `docker buildx imagetools inspect
 # <image:tag>`; update NGINX_SHA256 from https://nginx.org/download/.
+#
+# There is deliberately no "# syntax=" line: it would fetch the program that
+# interprets this file by a movable tag, past every pin below. The frontend built
+# into BuildKit supports all that is used here. If a newer one is ever needed, pin
+# it by digest.
 #
 # Base images are pulled through mirror.gcr.io (Google's public pull-through cache
 # of Docker Hub) to dodge Docker Hub's anonymous pull rate limit on shared CI IPs.
@@ -185,7 +188,7 @@ COPY docker/www/posted.html /var/www/posted.html
 RUN nginx -t
 # The bundled rules and example includes must parse against this build too.
 COPY rules/ /etc/nginx/pow-rules/
-COPY examples/link-previews.conf examples/load-adaptive.conf examples/scoring.conf examples/metrics.conf /etc/nginx/pow-examples/
+COPY examples/link-previews.conf examples/load-adaptive.conf examples/scoring.conf examples/metrics.conf examples/regular-traffic-limits.conf /etc/nginx/pow-examples/
 COPY docker/nginx.rules.conf /etc/nginx/nginx.rules.conf
 RUN nginx -t -c /etc/nginx/nginx.rules.conf
 
@@ -202,7 +205,7 @@ COPY docker/www/posted.html /var/www/posted.html
 RUN nginx -t
 # The bundled rules and example includes must parse against this build too.
 COPY rules/ /etc/nginx/pow-rules/
-COPY examples/link-previews.conf examples/load-adaptive.conf examples/scoring.conf examples/metrics.conf /etc/nginx/pow-examples/
+COPY examples/link-previews.conf examples/load-adaptive.conf examples/scoring.conf examples/metrics.conf examples/regular-traffic-limits.conf /etc/nginx/pow-examples/
 COPY docker/nginx.rules.conf /etc/nginx/nginx.rules.conf
 RUN nginx -t -c /etc/nginx/nginx.rules.conf
 

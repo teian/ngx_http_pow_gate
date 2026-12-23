@@ -21,6 +21,7 @@
 use core::mem::offset_of;
 use ngx::core::{NGX_CONF_ERROR, NGX_CONF_OK};
 use ngx::ffi::*;
+use ngx::http::{HttpModule, HttpModuleConfExt, NgxHttpCoreModule};
 use ngx::ngx_string;
 use std::os::raw::{c_char, c_void};
 use std::ptr;
@@ -129,8 +130,9 @@ pub struct LocationConf {
     pub endpoint: ngx_str_t, // pow_gate_endpoint <prefix>
 
     // ── captured-request replay (a POST must survive the challenge) ──
-    pub replay: ngx_flag_t,     // pow_gate_replay on|off
-    pub replay_max_body: usize, // pow_gate_replay_max_body <size>
+    pub replay: ngx_flag_t,             // pow_gate_replay on|off
+    pub replay_max_body: usize,         // pow_gate_replay_max_body <size>
+    pub confirm_cross_site: ngx_flag_t, // pow_gate_confirm_cross_site on|off
 
     // ── clearance-cookie attributes (pow_gate_cookie_*) ──
     // Empty str / NGX_CONF_UNSET flag ⇒ merge applies the documented default.
@@ -154,9 +156,10 @@ pub struct LocationConf {
 pub struct MainConf {
     pub redemption_zone: *mut ngx_shm_zone_t,
     pub metrics_zone: *mut ngx_shm_zone_t,
-    pub state_file: ngx_str_t,  // pow_gate_state_file <file>
-    pub cluster: *mut c_void,   // optional cycle-owned Redis configuration
-    pub verifiers: *mut c_void, // map<name, Verifier> built by pow_gate_verifier {}
+    pub state_file: ngx_str_t,          // pow_gate_state_file <file>
+    pub client_redemptions: ngx_uint_t, // pow_gate_client_redemptions N
+    pub cluster: *mut c_void,           // optional cycle-owned Redis configuration
+    pub verifiers: *mut c_void,         // map<name, Verifier> built by pow_gate_verifier {}
 }
 
 // Context masks reused below.
@@ -167,7 +170,7 @@ const SERVER_LOCATION: ngx_uint_t = (NGX_HTTP_SRV_CONF | NGX_HTTP_LOC_CONF) as n
 // ───────────────────────────── command table ─────────────────────────────────
 
 #[no_mangle]
-pub static mut NGX_HTTP_POW_GATE_COMMANDS: [ngx_command_t; 31] = [
+pub static mut NGX_HTTP_POW_GATE_COMMANDS: [ngx_command_t; 33] = [
     // pow_gate on|off;
     ngx_command_t {
         name: ngx_string!("pow_gate"),
@@ -317,6 +320,17 @@ pub static mut NGX_HTTP_POW_GATE_COMMANDS: [ngx_command_t; 31] = [
         offset: offset_of!(LocationConf, replay_max_body),
         post: ptr::null_mut(),
     },
+    // pow_gate_confirm_cross_site on|off;  (when another website led here and
+    // the browser withheld SameSite cookies, ask before reloading the page: the
+    // reload comes from this site and would send them.)
+    ngx_command_t {
+        name: ngx_string!("pow_gate_confirm_cross_site"),
+        type_: HTTP_SERVER_LOCATION | NGX_CONF_FLAG as ngx_uint_t,
+        set: Some(ngx_conf_set_flag_slot),
+        conf: NGX_HTTP_LOC_CONF_OFFSET,
+        offset: offset_of!(LocationConf, confirm_cross_site),
+        post: ptr::null_mut(),
+    },
     // ── clearance-cookie attributes ──
     // pow_gate_cookie_name <name>;
     ngx_command_t {
@@ -428,6 +442,16 @@ pub static mut NGX_HTTP_POW_GATE_COMMANDS: [ngx_command_t; 31] = [
         offset: offset_of!(MainConf, state_file),
         post: ptr::null_mut(),
     },
+    // pow_gate_client_redemptions N;  (how many clearances one client network
+    // may redeem from the local store per token lifetime; 0 = no limit — http.)
+    ngx_command_t {
+        name: ngx_string!("pow_gate_client_redemptions"),
+        type_: (NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1) as ngx_uint_t,
+        set: Some(ngx_conf_set_num_slot),
+        conf: NGX_HTTP_MAIN_CONF_OFFSET,
+        offset: offset_of!(MainConf, client_redemptions),
+        post: ptr::null_mut(),
+    },
     // pow_gate_verifier <name> { ... };   global registry — http only (block).
     ngx_command_t {
         name: ngx_string!("pow_gate_verifier"),
@@ -503,6 +527,9 @@ pub extern "C" fn create_main_conf(cf: *mut ngx_conf_t) -> *mut c_void {
     unsafe {
         let p = ngx_pcalloc((*cf).pool, std::mem::size_of::<MainConf>()) as *mut MainConf;
         // pcalloc zeroes; the verifier map is built lazily by the block parser.
+        if !p.is_null() {
+            (*p).client_redemptions = UNSET_UINT;
+        }
         p as *mut c_void
     }
 }
@@ -536,6 +563,7 @@ pub extern "C" fn create_location_conf(cf: *mut ngx_conf_t) -> *mut c_void {
         (*p).require_proof = NGX_CONF_UNSET as ngx_flag_t;
         (*p).replay = NGX_CONF_UNSET as ngx_flag_t;
         (*p).replay_max_body = UNSET_SIZE;
+        (*p).confirm_cross_site = NGX_CONF_UNSET as ngx_flag_t;
         (*p).cookie_secure = NGX_CONF_UNSET as ngx_flag_t;
         (*p).cookie_scope_suffix = NGX_CONF_UNSET as ngx_flag_t;
         (*p).cookie_httponly = NGX_CONF_UNSET as ngx_flag_t;
@@ -550,6 +578,40 @@ unsafe extern "C" fn drop_resolved(data: *mut c_void) {
     drop(Box::from_raw(
         data.cast::<std::sync::OnceLock<Box<crate::runtime::Cfg>>>(),
     ));
+}
+
+/// Re-evaluate the variables of a policy value on every use.
+///
+/// nginx keeps a `map` result for the whole request, across internal redirects
+/// too. A decision taken in one location (`try_files … /index.php`) would then
+/// also hold in the next, whatever that location's `pow_gate_weights` or the new
+/// `$uri` say. The flag is what `volatile` sets in a `map`. It reaches the
+/// variables named in the directive, not maps those build on.
+unsafe fn evaluate_afresh(cf: *mut ngx_conf_t, value: *const ngx_http_complex_value_t) {
+    let (Some(value), Some(core)) = (
+        value.as_ref(),
+        (*cf).http_main_conf_unchecked::<ngx_http_core_main_conf_t>(NgxHttpCoreModule::module()),
+    ) else {
+        return;
+    };
+    let core = core.as_ref();
+    let mut index = value.flushes;
+    if index.is_null() || core.variables_keys.is_null() {
+        return;
+    }
+    let used = core.variables.elts.cast::<ngx_http_variable_t>();
+    let keys = &(*core.variables_keys).keys;
+    while *index != ngx_uint_t::MAX {
+        let name = crate::response::as_bytes(&(*used.add(*index)).name);
+        for position in 0..keys.nelts {
+            let key = &*keys.elts.cast::<ngx_hash_key_t>().add(position);
+            if crate::response::as_bytes(&key.key) == name {
+                let variable = key.value.cast::<ngx_http_variable_t>();
+                (*variable).flags |= NGX_HTTP_VAR_NOCACHEABLE as ngx_uint_t;
+            }
+        }
+        index = index.add(1);
+    }
 }
 
 pub extern "C" fn merge_location_conf(
@@ -597,6 +659,7 @@ pub extern "C" fn merge_location_conf(
         // Default tracks nginx's own client_max_body_size default (1m): a body
         // the server would accept is a body worth keeping across a challenge.
         merge_size(&mut conf.replay_max_body, prev.replay_max_body, 1024 * 1024);
+        merge_flag(&mut conf.confirm_cross_site, prev.confirm_cross_site, 1);
 
         merge_str(&mut conf.cookie_name, &prev.cookie_name, b"pow_clearance");
         merge_flag(&mut conf.cookie_scope_suffix, prev.cookie_scope_suffix, 1);
@@ -669,6 +732,43 @@ pub extern "C" fn merge_location_conf(
         // and additionally fails closed (see runtime::load_key / Cfg::key_ok),
         // which also covers the case where only the worker user can't read it.
         if conf.enabled != 0 {
+            // Every path under the endpoint prefix belongs to the module, so a
+            // sloppy value would swallow pages, or all of the site.
+            let endpoint = crate::response::as_bytes(&conf.endpoint);
+            if endpoint.len() < 3 || endpoint[0] != b'/' || !endpoint.ends_with(b"/") {
+                eprintln!(
+                    "[pow_gate] pow_gate_endpoint must start and end with \"/\" and name \
+                     a path of its own, such as /.pow/"
+                );
+                return NGX_CONF_ERROR;
+            }
+            let texts = [
+                &conf.endpoint,
+                &conf.policy,
+                &conf.page_path,
+                &conf.nojs_page_path,
+                &conf.hmac_key_file,
+                &conf.cookie_name,
+                &conf.cookie_domain,
+                &conf.cookie_path,
+                &conf.cookie_samesite,
+            ];
+            if texts
+                .iter()
+                .any(|value| crate::response::text(value).is_none())
+            {
+                eprintln!("[pow_gate] directive values must be valid UTF-8");
+                return NGX_CONF_ERROR;
+            }
+            for value in [conf.trusted, conf.decision, conf.difficulty_scale] {
+                evaluate_afresh(cf, value);
+            }
+            if !conf.weights.is_null() {
+                let values = (*conf.weights).elts.cast::<ngx_http_complex_value_t>();
+                for index in 0..(*conf.weights).nelts {
+                    evaluate_afresh(cf, values.add(index));
+                }
+            }
             if conf.difficulty == 0 || conf.clearance_ttl <= 0 {
                 eprintln!("[pow_gate] difficulty and clearance TTL must be positive");
                 return NGX_CONF_ERROR;

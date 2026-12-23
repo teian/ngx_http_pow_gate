@@ -672,6 +672,18 @@ fn main() {
     }
     println!("✓ challenged PUT captured too (method echoed verbatim)");
 
+    // 11a'. a form another website submitted is never handed back: re-issued by
+    //       the solver it would become a same-origin request.
+    let foreign = post_form(
+        &format!("{base}{form_path}"),
+        form_body,
+        &[("Sec-Fetch-Site", "cross-site")],
+    );
+    if extract_replay(&foreign.body).is_some() {
+        fail("a cross-site POST was captured for replay");
+    }
+    println!("✓ cross-site POST is challenged but not captured");
+
     // 11b. `pow_gate_replay off` → the plain page, request lost (as before).
     let off = post_form(&format!("{base}/replay-off"), form_body, &[]);
     if extract_replay(&off.body).is_some() {
@@ -876,6 +888,10 @@ fn send_body(method: &str, url: &str, body: &str, headers: &[(&str, &str)]) -> P
         .set("Content-Type", "application/x-www-form-urlencoded")
         .set("Sec-Fetch-Dest", "document")
         .set("Sec-Fetch-Mode", "navigate");
+    // The site's own form, unless the caller says where it came from.
+    if !headers.iter().any(|(k, _)| *k == "Sec-Fetch-Site") {
+        req = req.set("Sec-Fetch-Site", "same-origin");
+    }
     for (k, v) in headers {
         req = req.set(k, v);
     }

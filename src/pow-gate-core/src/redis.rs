@@ -7,6 +7,9 @@ pub const HEALTH: &str = "if redis.call('GET',KEYS[1])~=ARGV[1] or not tonumber(
 // Redis is the common clock. The non-expiring high-water key prevents backward
 // clock adjustments from reopening a token whose spent marker already expired.
 // Epoch + high-water keys are explicitly provisioned, never recreated here.
+// The marker's TTL counts from Redis' own clock, not from the high-water mark:
+// after a backward step the mark stands still while `expires` is still ahead,
+// so a TTL measured from the mark would lapse before the token does.
 pub const CONSUME: &str = r#"
 if redis.call('GET',KEYS[1])~=ARGV[1] then return -2 end
 local previous=tonumber(redis.call('GET',KEYS[3]))
@@ -18,7 +21,7 @@ local now=math.max(current,previous)
 local expires=tonumber(ARGV[2])
 if expires<=now then return -1 end
 if now>previous then redis.call('SET',KEYS[3],tostring(now)) end
-if redis.call('SET',KEYS[2],'1','NX','EX',expires-now+skew+1) then return 1 end
+if redis.call('SET',KEYS[2],'1','NX','EX',expires-current+skew+1) then return 1 end
 return 0
 "#;
 

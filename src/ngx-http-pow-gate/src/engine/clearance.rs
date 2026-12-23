@@ -85,10 +85,12 @@ fn verified(
                     Some(x) => x,
                     None => return false,
                 };
-                let (method, path) = runtime::method_and_path(r);
+                let Some(path) = runtime::path(r) else {
+                    return false;
+                };
                 match proof::check(
                     cleared.public_key(),
-                    method,
+                    runtime::method(r),
                     path,
                     ts,
                     &sig,

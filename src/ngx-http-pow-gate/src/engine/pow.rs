@@ -198,6 +198,8 @@ extern "C" fn verify_body(r: *mut ngx_http_request_t) {
         difficulty,
         kind: "pow",
         lifetime: CHALLENGE_GRACE,
+        // The difficulty the token was issued at, which its MAC covers.
+        cheap: crate::redemption::is_cheap(challenge.difficulty),
     };
     crate::redemption::redeem(req, &challenge.token, challenge.exp, grant);
 }

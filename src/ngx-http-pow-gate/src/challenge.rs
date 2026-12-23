@@ -27,8 +27,8 @@ use ngx::core::Status;
 use ngx::ffi::{ngx_conf_t, ngx_http_request_t, ngx_pnalloc, ngx_str_t, ngx_uint_t};
 use ngx::http::{HTTPStatus, Request};
 
-use crate::response::{as_bytes, as_str};
-use crate::runtime::Cfg;
+use crate::response::{as_bytes, as_str, Part};
+use crate::runtime::{self, Cfg};
 
 // Assets live at the repo root; this crate is two levels down (crates/<name>/),
 // so embed them via CARGO_MANIFEST_DIR to stay correct regardless of build CWD.
@@ -205,15 +205,41 @@ fn replace_all(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
 /// The page itself then fetches `{endpoint}challenge`, runs the solver from
 /// `{endpoint}solver.js`, POSTs `{endpoint}verify`, and reloads on success — the
 /// module owns those internal endpoints (routed in [`route_internal`]).
-pub fn serve_challenge_page(r: &mut Request, page: &ngx_str_t) -> Status {
+///
+/// A page that answers another website's request says so. The solver's reload
+/// comes from the protected origin and is therefore same-site, whatever led here.
+/// The marker keeps it from repeating a foreign `POST`, and lets it ask first when
+/// the reload would send cookies the browser withheld.
+pub fn serve_challenge_page(r: &mut Request, cfg: &Cfg, page: &ngx_str_t) -> Status {
+    let page = unsafe { as_bytes(page) };
+    let method = runtime::method(r);
+    let foreign = if matches!(method, "GET" | "HEAD") {
+        cfg.confirm_cross_site && runtime::is_cross_site(r)
+    } else {
+        !runtime::is_same_origin(r)
+    };
+    let tag = foreign.then(|| {
+        let cookies = cfg
+            .confirm_cross_site
+            .then(|| runtime::cookie_digests(r, &cfg.cookie.name));
+        pow_gate_core::replay::cross_site_tag(method, cookies.as_deref())
+    });
+    let (head, tail) = match tag {
+        Some(_) => page.split_at(pow_gate_core::replay::insertion_point(page)),
+        None => (page, &[][..]),
+    };
     // All callers supply the configuration-pool page_cache. Its nginx cycle
     // remains alive while any request (including buffered output) uses it.
     unsafe {
-        crate::response::send_cached_and_finish(
+        crate::response::send_shared_and_finish(
             r,
             HTTPStatus::OK,
             "text/html; charset=utf-8",
-            as_bytes(page),
+            &[
+                Part::Shared(head),
+                Part::Copied(tag.as_deref().unwrap_or("").as_bytes()),
+                Part::Shared(tail),
+            ],
             &[],
         )
     }
@@ -226,61 +252,48 @@ pub fn serve_challenge_page(r: &mut Request, page: &ngx_str_t) -> Status {
 /// `/challenge` issues what the decision demands. `nojs_template` backs the
 /// `pass` endpoint's too-early re-challenge.
 ///
-/// Returns `Some(status)` when the request was one of ours, `None` otherwise.
+/// `suffix` is client-chosen bytes. The whole prefix is the module's: these
+/// routes are served before any decision or clearance check, so a suffix that is
+/// not one of them must end here instead of reaching the upstream unchecked.
 pub fn route_internal(
     r: &mut Request,
     cfg: &Cfg,
-    suffix: &str,
+    suffix: &[u8],
     required: pow_gate_core::context::Assurance,
     scale: u64,
     nojs_template: &ngx_str_t,
-) -> Option<Status> {
-    let raw = r as *mut Request as *mut ngx::ffi::ngx_http_request_t;
-    let method = unsafe { as_str(&(*raw).method_name) };
+) -> Status {
+    let method = runtime::method(r);
     let method_ok = match suffix {
-        "challenge" | "pass" | "status" => method == "GET",
-        "solver.js" => method == "GET" || method == "HEAD",
-        "verify" => method == "POST",
+        b"challenge" | b"pass" | b"status" => method == "GET",
+        b"solver.js" => method == "GET" || method == "HEAD",
+        b"verify" => method == "POST",
         _ => true,
     };
-    if matches!(suffix, "challenge" | "pass" | "status" | "verify" | "trap")
-        || (suffix == "solver.js" && !method_ok)
-    {
+    if suffix != b"solver.js" || !method_ok {
         crate::response::no_store(r);
     }
     if !method_ok {
-        return Some(HTTPStatus::NOT_ALLOWED.into());
+        return HTTPStatus::NOT_ALLOWED.into();
     }
     match suffix {
-        "challenge" => Some(crate::engine::pow::issue_challenge(r, cfg, required, scale)),
-        "solver.js" => {
+        b"challenge" => crate::engine::pow::issue_challenge(r, cfg, required, scale),
+        b"solver.js" => {
             crate::observability::record(r, "asset", "solver", 0);
-            Some(serve_solver(r))
+            serve_solver(r)
         }
-        "verify" => Some(crate::engine::pow::verify_solution(r)),
-        "status" => Some(status(r, cfg, required)),
-        "pass" => Some(crate::engine::nojs::pass(r, cfg, nojs_template, required)),
-        "trap" => Some(trap(r)),
-        _ => None,
+        b"verify" => crate::engine::pow::verify_solution(r),
+        b"status" => status(r, cfg, required),
+        b"pass" => crate::engine::nojs::pass(r, cfg, nojs_template, required),
+        b"trap" => trap(r),
+        _ => {
+            crate::observability::record(r, "rejected", "unknown_endpoint", 0);
+            not_found(r)
+        }
     }
 }
 
-/// `{endpoint}trap` — the honeypot. The embedded challenge page links here
-/// from an element no browser shows and no person can reach, so a request is
-/// a client that follows every `href` it parses. The gate only reports it: as
-/// `$pow_gate_result = honeypot`, in the outcome counters, and as a WARN line
-/// in the error log (which nginx completes with `client: <address>`) for
-/// fail2ban or a similar tool to act on.
-fn trap(r: &mut Request) -> Status {
-    crate::observability::record(r, "honeypot", "trap", 0);
-    let raw = r as *mut Request as *mut ngx_http_request_t;
-    unsafe {
-        ngx::ngx_log_error!(
-            ngx::ffi::NGX_LOG_WARN,
-            (*(*raw).connection).log,
-            "pow_gate honeypot hit"
-        );
-    }
+fn not_found(r: &mut Request) -> Status {
     crate::response::send_and_finish_with_headers(
         r,
         HTTPStatus::NOT_FOUND,
@@ -290,11 +303,53 @@ fn trap(r: &mut Request) -> Status {
     )
 }
 
+/// `{endpoint}trap` — the honeypot. The embedded challenge page links here
+/// from an element no browser shows and no person can reach, so a request is
+/// a client that follows every `href` it parses. The gate only reports it: as
+/// `$pow_gate_result = honeypot`, in the outcome counters, and as a WARN line
+/// in the error log (which nginx completes with `client: <address>`) for
+/// fail2ban or a similar tool to act on.
+///
+/// That line gets addresses banned, so a browser that was merely made to load
+/// the URL must not cause it: any website, forum post or mail can embed it as an
+/// image. Browsers say so in their fetch metadata. Only a navigation from the
+/// site itself counts, or a client that sends no such metadata, as simple
+/// crawlers do.
+fn trap(r: &mut Request) -> Status {
+    let is = |name, expected: &str| {
+        runtime::header(r, name).is_none_or(|value| value.eq_ignore_ascii_case(expected))
+    };
+    if !is("sec-fetch-site", "same-origin") || !is("sec-fetch-dest", "document") {
+        crate::observability::record(r, "rejected", "trap_not_followed", 0);
+        return not_found(r);
+    }
+    crate::observability::record(r, "honeypot", "trap", 0);
+    let raw = r as *mut Request as *mut ngx_http_request_t;
+    unsafe {
+        ngx::ngx_log_error!(
+            ngx::ffi::NGX_LOG_WARN,
+            (*(*raw).connection).log,
+            "pow_gate honeypot hit"
+        );
+    }
+    not_found(r)
+}
+
 /// `GET {endpoint}status`: is the presented clearance accepted? Always carries
 /// the server time (`X-Pow-Now`) and is never cached, so a client can also use
 /// it, with or without a proof, to resync its clock.
+///
+/// With `X-Pow-Seen`, the cookie digests from a cross-site page's marker, the
+/// response says in `X-Pow-Withheld` whether this same-origin request carries
+/// cookies the cross-site one did not.
 fn status(r: &mut Request, cfg: &Cfg, required: pow_gate_core::context::Assurance) -> Status {
     use crate::engine::clearance::{check_clearance, Clearance};
+    if let Some(seen) = runtime::header(r, "x-pow-seen") {
+        let cookies = runtime::cookie_digests(r, &cfg.cookie.name);
+        if pow_gate_core::cookie::withheld(&seen, &cookies) {
+            let _ = r.add_header_out("X-Pow-Withheld", "1");
+        }
+    }
     let now = crate::runtime::now().to_string();
     let base = [("Cache-Control", "no-store"), ("X-Pow-Now", now.as_str())];
     match check_clearance(r, cfg, required) {
@@ -337,11 +392,11 @@ fn serve_solver(r: &mut Request) -> Status {
     };
     // The embedded asset is static and nginx's memory flag forbids writes.
     unsafe {
-        crate::response::send_cached_and_finish(
+        crate::response::send_shared_and_finish(
             r,
             HTTPStatus::OK,
             "text/javascript; charset=utf-8",
-            SOLVER_JS,
+            &[Part::Shared(SOLVER_JS)],
             &[("Cache-Control", cache)],
         )
     }

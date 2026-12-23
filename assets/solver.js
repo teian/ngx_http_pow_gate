@@ -20,7 +20,8 @@
  *      sandbox result page does)
  *   6. re-issue the captured request if the page carries one (see "captured
  *      request" below — this is what keeps a challenged POST alive), else
- *      location.reload() into the now-cleared origin
+ *      location.reload() into the now-cleared origin — after asking, if another
+ *      website led here and the browser withheld cookies (see "cross-site")
  *
  * Worker trick: this same file doubles as the worker script (new Worker(SRC)).
  * A worker has no `document`, takes the branch right below the shared helpers,
@@ -443,14 +444,16 @@
   //   <script id="pow-replay" type="application/json">
   //   {"method":"POST","url":"/order","type":"<content-type>","body":"<base64url>"}
   // and we re-issue it here, once the clearance cookie is set. Absent tag →
-  // nothing was captured (a GET, replay off, body too large) → plain reload.
-  function readReplay() {
-    var n = document.getElementById("pow-replay");
+  // nothing was captured (a GET, replay off, body too large, or a request some
+  // other website sent) → plain reload.
+  function readBlock(id) {
+    var n = document.getElementById(id);
     if (!n) return null;
-    try {
-      var rq = JSON.parse(n.textContent);
-      return rq && rq.method && rq.url ? rq : null;
-    } catch (e) { return null; }
+    try { return JSON.parse(n.textContent) || null; } catch (e) { return null; }
+  }
+  function readReplay() {
+    var rq = readBlock("pow-replay");
+    return rq && rq.method && rq.url ? rq : null;
   }
 
   function unb64url(s) {
@@ -461,22 +464,34 @@
     return out;
   }
 
-  // Form-encoded bodies go back as a real form submit: the browser then owns
+  // What a form can send goes back as a real form submit: the browser then owns
   // redirects, history, rendering and downloads exactly as it would have for
-  // the original submit. Re-encoding is byte-identical for UTF-8 forms, which
-  // is all a browser produces.
-  function replayAsForm(rq, bytes) {
+  // the original submit, and honours the response's own headers (its
+  // Content-Security-Policy, Content-Disposition). `fields` is a list of
+  // [name, string | File].
+  function submitForm(rq, enctype, fields) {
     var f = document.createElement("form");
     f.setAttribute("method", "post");
     f.setAttribute("action", rq.url);
-    f.setAttribute("enctype", "application/x-www-form-urlencoded");
+    f.setAttribute("enctype", enctype);
     f.setAttribute("accept-charset", "utf-8");
     f.style.display = "none";
-    new URLSearchParams(new TextDecoder().decode(bytes)).forEach(function (v, k) {
-      var i = document.createElement("input");
-      i.setAttribute("type", "hidden");
-      i.setAttribute("name", k);
-      i.setAttribute("value", v);
+    fields.forEach(function (field) {
+      var i = document.createElement("input"), v = field[1];
+      i.setAttribute("name", field[0]);
+      if (typeof v === "string") {
+        i.setAttribute("type", "hidden");
+        i.setAttribute("value", v);
+      } else {
+        i.setAttribute("type", "file");
+        // An input nobody chose a file for is sent as a nameless empty one,
+        // which is what an empty file input submits by itself.
+        if (v.name || v.size) {
+          var files = new DataTransfer();
+          files.items.add(v);
+          i.files = files.files;
+        }
+      }
       f.appendChild(i);
     });
     document.body.appendChild(f);
@@ -485,12 +500,25 @@
     HTMLFormElement.prototype.submit.call(f);
   }
 
-  // Everything else (multipart uploads, JSON, and every method a form cannot
-  // express — PUT, PATCH, DELETE, PROPFIND, …) goes back
-  // byte-for-byte through fetch — which also carries the per-request proof,
-  // since installProofFetch() has wrapped it by now. The address bar already
-  // shows the original URL (this page WAS the answer to that request), so
-  // writing the response document out lands the user where they expected.
+  // Re-encoding is byte-identical for UTF-8 forms, which is all a browser
+  // produces (multipart gets a new boundary).
+  async function formFields(type, bytes) {
+    if (/^application\/x-www-form-urlencoded\b/i.test(type))
+      return Array.from(new URLSearchParams(new TextDecoder().decode(bytes)));
+    if (/^multipart\/form-data\b/i.test(type))
+      return Array.from(await new Response(bytes, { headers: { "Content-Type": type } }).formData());
+    // text/plain is "name=value" lines without any escaping, so where one field
+    // ends cannot be told. One field holding all of it yields the same bytes.
+    var text = new TextDecoder().decode(bytes).replace(/\r\n$/, ""), at = text.indexOf("=");
+    if (at < 0) throw new Error("not a form body");
+    return [[text.slice(0, at), text.slice(at + 1)]];
+  }
+
+  // Everything else (JSON, and every method a form cannot express — PUT, PATCH,
+  // DELETE, PROPFIND, …) goes back byte-for-byte through fetch, which also
+  // carries the per-request proof, since installProofFetch() has wrapped it by
+  // now. The answer is shown as text, never as HTML: this document runs on the
+  // protected origin, without the headers the application sent to contain it.
   async function replayAsFetch(rq, bytes) {
     var res = await fetch(rq.url, {
       method: rq.method,
@@ -499,18 +527,60 @@
       credentials: "same-origin",
     });
     if (res.redirected && res.url) { location.replace(res.url); return; }
-    var text = await res.text();
-    var html = /html/i.test(res.headers.get("Content-Type") || "")
-      ? text
-      : "<pre>" + text.replace(/&/g, "&amp;").replace(/</g, "&lt;") + "</pre>";
-    document.open(); document.write(html); document.close();
+    var pre = document.createElement("pre");
+    pre.textContent = await res.text();
+    document.body.textContent = "";
+    document.body.appendChild(pre);
   }
 
   async function replay(rq) {
     var bytes = unb64url(rq.body);
-    var form = /^application\/x-www-form-urlencoded\b/i.test(rq.type || "");
-    if (form && rq.method.toUpperCase() === "POST") return replayAsForm(rq, bytes);
+    var form = /^(application\/x-www-form-urlencoded|multipart\/form-data|text\/plain)\b/i.exec(rq.type || "");
+    if (form && rq.method.toUpperCase() === "POST")
+      return submitForm(rq, form[1].toLowerCase(), await formFields(rq.type, bytes));
     return replayAsFetch(rq, bytes);
+  }
+
+  // ───────────────────────────── cross-site ───────────────────────────────────
+  // A reload from this page is a same-site request, even when another website's
+  // link led here. That matters to an application whose SameSite cookies the
+  // browser withheld from the original request: the reload would send them, and
+  // so carry out the other website's request in the visitor's session. The module
+  // marks such pages:
+  //   <script id="pow-cross-site" type="application/json">
+  //   {"method":"GET","cookies":"1a2b3c4d,…"}
+  // `cookies` are digests of the cookie names that did arrive. {endpoint}status
+  // compares them with its own, same-origin request (see clearanceAccepted): only
+  // if that carries more is the visitor asked. Without cookies nothing is withheld,
+  // so a first visit from a search engine goes straight on.
+  var foreign = readBlock("pow-cross-site");
+  var withheld = false;
+
+  function proceed() {
+    // Reloading the answer to a POST would send the POST again. It was not ours
+    // to repeat (or it would have been captured), so ask for the page instead.
+    if (foreign && !/^(GET|HEAD)$/.test(foreign.method)) location.replace(location.pathname + location.search);
+    else location.reload();
+  }
+
+  function askToProceed() {
+    var target = location.pathname + location.search;
+    if (target.length > 120) target = target.slice(0, 120) + "…";
+    status("");
+    var box = $("pow-confirm");
+    if (!box) { box = document.createElement("p"); document.body.appendChild(box); }
+    var button = document.createElement("button");
+    button.type = "button";
+    button.textContent = tr("continue", "Continue");
+    // A click aimed at the page that opened this one must not land here.
+    button.disabled = true;
+    setTimeout(function () { button.disabled = false; }, 1000);
+    button.addEventListener("click", function () { button.disabled = true; proceed(); });
+    box.textContent = tr("cross_site", "Another website sent you to {url}. Open this page?")
+      .replace("{url}", function () { return target; });
+    box.appendChild(document.createElement("br"));
+    box.appendChild(button);
+    box.hidden = false;
   }
 
   // ───────────────────────────────── main ─────────────────────────────────────
@@ -610,10 +680,12 @@
     for (var k = 0; k < 2; k++) {
       var proof = await signProof(kp.privateKey, "GET", path);
       var sent = performance.now();
+      var headers = { "X-Pow-Proof": proof };
+      if (foreign && typeof foreign.cookies === "string") headers["X-Pow-Seen"] = foreign.cookies;
       var res = await fetchBounded(ENDPOINT + "status", {
-        credentials: "same-origin", cache: "no-store",
-        headers: { "X-Pow-Proof": proof },
+        credentials: "same-origin", cache: "no-store", headers: headers,
       }, true);
+      withheld = res.headers.get("X-Pow-Withheld") === "1";
       if (res.ok) return true;
       var skewed = res.headers.get("X-Pow-Reason") === "proof_skew";
       syncFromHeader(res, sent);
@@ -661,7 +733,8 @@
         try { await replay(rq); return; }
         catch (e) { console.error("[pow] replay", e); }
       }
-      location.reload();
+      if (withheld) askToProceed();
+      else proceed();
     } catch (e) {
       console.error("[pow]", e);
       if (!STOPPED) fail(e);

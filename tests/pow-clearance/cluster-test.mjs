@@ -4,7 +4,7 @@
 import { request } from 'node:http';
 import { createConnection, createServer } from 'node:net';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, rmSync, readdirSync, readlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -188,15 +188,74 @@ try {
  assert.equal((await verify(ambiguous, committed)).status, 503);
  assert.equal((await verify(b, committed)).status, 409);
  console.log('ok: fragmented RESP and lost Redis acceptance replies fail closed without undoing markers');
+ // One client can neither make Redis work for a token it already spent, nor
+ // take every slot, nor cost a TCP connection per redemption.
+ const frugal = await start('frugal'); await ready(frugal);
+ const calls = async () => Number((await redis('INFO', 'commandstats')).match(/cmdstat_eval:calls=(\d+)/)[1]);
+ const connections = async () => Number((await redis('INFO', 'stats')).match(/total_connections_received:(\d+)/)[1]);
+ const spent = await submission(frugal);
+ assert.equal((await verify(frugal, spent)).status, 204);
+ let evals = await calls();
+ const replays = await Promise.all(Array.from({length: 300}, () => verify(frugal, spent)));
+ assert(replays.every(r => r.status === 409), 'a replay flood must not turn into 503');
+ // Each of the two workers may ask once; the health checks of all nodes add a few.
+ evals = await calls() - evals;
+ assert(evals < 60, `300 replays of one token caused ${evals} Redis calls`);
+ const batch = [];
+ for (let i = 0; i < 60; i++) batch.push(await submission(frugal));
+ let opened = await connections();
+ for (const item of batch) assert.equal((await verify(frugal, item)).status, 204);
+ opened = await connections() - opened;
+ assert(opened < 20, `60 redemptions opened ${opened} Redis connections`);
+ console.log(`ok: 300 replays cost ${evals} Redis calls, 60 redemptions ${opened} connections`);
+ // A client that resets right after its request must not keep its connection.
+ // Sockets held by the workers, without those connected to Redis.
+ const workersOf = node => readFileSync(`/proc/${node.pid}/task/${node.pid}/children`, 'utf8').trim().split(' ').map(Number);
+ const open = node => workersOf(node).reduce((sum, pid) => {
+  const toRedis = new Set(readFileSync(`/proc/${pid}/net/tcp`, 'utf8').split('\n').slice(1).map(line => line.trim().split(/\s+/))
+   .filter(fields => fields[2]?.endsWith(':' + Number(redisPort).toString(16).toUpperCase().padStart(4, '0'))).map(fields => `socket:[${fields[9]}]`));
+  return sum + readdirSync(`/proc/${pid}/fd`).filter(fd => {
+   try { const link = readlinkSync(`/proc/${pid}/fd/${fd}`); return link.startsWith('socket:') && !toRedis.has(link); } catch { return false; }
+  }).length;
+ }, 0);
+ const idle = open(frugal), bytes = [];
+ for (let i = 0; i < 40; i++) {
+  const data = JSON.stringify(await submission(frugal));
+  bytes.push(`POST /.pow/verify HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: ${ua}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(data)}\r\n\r\n${data}`);
+ }
+ // Stopped workers find request and reset in one event-loop report.
+ const workers = workersOf(frugal);
+ for (const pid of workers) process.kill(pid, 'SIGSTOP');
+ try {
+  await Promise.all(bytes.map(data => new Promise((done, failed) => {
+   const socket = createConnection({host: '127.0.0.1', port: Number(new URL(frugal.base).port)}, () => socket.write(data, () => { socket.resetAndDestroy(); done(); }));
+   socket.on('error', failed);
+  })));
+ } finally { for (const pid of workers) process.kill(pid, 'SIGCONT'); }
+ await delay(1500);
+ assert(open(frugal) <= idle, `${open(frugal) - idle} connections of vanished clients stayed open`);
+ console.log('ok: clients that reset during redemption release their connections');
+ // The marker of a spent token outlives the token even when Redis' clock runs
+ // behind the shared high-water mark (as after a backward step).
+ const behind = await submission(frugal);
+ await redis('SET', baseKey + ':clock', Math.floor(Date.now() / 1000) + 100);
+ assert.equal((await verify(frugal, behind)).status, 204);
+ const ttl = await redis('TTL', `${baseKey}:${epoch}:spent:${createHash('sha256').update(behind.token).digest('hex')}`);
+ assert(ttl > 110, `spent marker lives ${ttl} s, the token about 120 s`);
+ await redis('SET', baseKey + ':clock', Math.floor(Date.now() / 1000));
+ console.log('ok: spent markers outlive their token after a backward clock step');
  // Queue saturation, timeouts, and client cancellation under an unavailable
  // primary must neither block the nginx event loop nor leak request pointers.
  const tiny = await start('tiny', namespace, 'connections 1; queue 1; timeout 100;');
  await ready(tiny);
- const stalled = await submission(tiny);
+ const stalled = [];
+ for (let i = 0; i < 12; i++) stalled.push(await submission(tiny));
  await redis('CLIENT', 'PAUSE', '1000', 'ALL');
  const t0 = Date.now();
- const rejected = await Promise.all(Array.from({length: 12}, () => verify(tiny, stalled)));
- assert(rejected.every(r => r.status === 503));
+ const rejected = await Promise.all(stalled.map(item => verify(tiny, item)));
+ // 503: Redis did not answer in time. 429: this client already had a job waiting.
+ assert(rejected.every(r => r.status === 503 || r.status === 429), rejected.map(r => r.status).join());
+ assert(rejected.some(r => r.status === 503) && rejected.some(r => r.status === 429));
  assert(Date.now() - t0 < 900, 'Redis queue blocked the event loop');
  assert.equal((await send(tiny, 'GET', '/', null, {Cookie: cookie})).text, 'upstream-content');
  await delay(1100); await ready(tiny);

@@ -30,3 +30,11 @@ fn resp_encoding_cannot_inject_commands() {
     assert_ne!(a[1], redis::keys("site", "new-epoch", "challenge")[1]);
     assert_eq!(a[1], redis::keys("site", "epoch", "challenge")[1]);
 }
+
+#[test]
+fn spent_marker_outlives_the_token_after_a_backward_clock_step() {
+    // The marker's TTL must come from Redis' real clock: measured from the
+    // high-water mark it would lapse while the token is still redeemable.
+    assert!(redis::CONSUME.contains("'EX',expires-current+skew+1"));
+    assert!(redis::CONSUME.contains("if expires<=now then return -1"));
+}

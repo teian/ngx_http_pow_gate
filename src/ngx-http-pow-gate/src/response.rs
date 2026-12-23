@@ -3,7 +3,10 @@
 //! the FFI seam.
 
 use ngx::core::Status;
-use ngx::ffi::{ngx_chain_t, ngx_http_finalize_request, ngx_http_request_t, ngx_str_t};
+use ngx::ffi::{
+    ngx_buf_t, ngx_chain_t, ngx_http_discard_request_body, ngx_http_finalize_request,
+    ngx_http_request_t, ngx_str_t, ngx_uint_t, NGX_HTTP_HEAD,
+};
 use ngx::http::{HTTPStatus, Request};
 use std::ptr;
 
@@ -31,15 +34,24 @@ pub fn clock_headers(r: &mut Request, proof_skew: bool) {
     }
 }
 
-/// Borrow an `ngx_str_t` as `&str` (nginx strings are not NUL-terminated).
+/// Borrow an `ngx_str_t` as `&str`, or `None` when it is not UTF-8. Clients
+/// choose the bytes of a request and nginx does not check their encoding, so
+/// this is never assumed: a `str` with other bytes in it is undefined behaviour,
+/// and slicing one inside a sequence panics, which ends the worker.
 ///
 /// # Safety
 /// `s.data` must point to `s.len` valid bytes that outlive `'a` (request pool).
+pub unsafe fn text<'a>(s: &ngx_str_t) -> Option<&'a str> {
+    std::str::from_utf8(as_bytes(s)).ok()
+}
+
+/// [`text`], with the empty string for anything that is not UTF-8. For values
+/// where empty already means "absent" or "refuse".
+///
+/// # Safety
+/// As for [`text`].
 pub unsafe fn as_str<'a>(s: &ngx_str_t) -> &'a str {
-    if s.len == 0 || s.data.is_null() {
-        return "";
-    }
-    std::str::from_utf8_unchecked(std::slice::from_raw_parts(s.data, s.len))
+    text(s).unwrap_or("")
 }
 
 /// Borrow an `ngx_str_t` as bytes.
@@ -111,19 +123,63 @@ pub fn send_with_headers(
     body: &[u8],
     headers: &[(&str, &str)],
 ) -> Status {
-    send_body(r, status, content_type, body, headers, true)
+    send_body(r, status, content_type, &[Part::Copied(body)], headers)
+}
+
+/// A piece of a response body.
+#[derive(Clone, Copy)]
+pub enum Part<'a> {
+    /// Copied into the request pool.
+    Copied(&'a [u8]),
+    /// Sent from where it is; see [`send_shared_and_finish`] for the contract.
+    Shared(&'a [u8]),
+}
+
+impl Part<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Part::Copied(bytes) | Part::Shared(bytes) => bytes,
+        }
+    }
+}
+
+/// Have nginx drop a request body nobody read. The gate answers before any
+/// content handler runs, so this is its job: on a keep-alive connection, bytes
+/// left behind are parsed as the next request, which lets one client smuggle a
+/// request into a connection that a proxy shares between users. Does nothing
+/// when the body was read, or when there is none.
+fn discard_request_body(r: &mut Request) -> Status {
+    let raw = r as *mut Request as *mut ngx_http_request_t;
+    Status(unsafe { ngx_http_discard_request_body(raw) })
+}
+
+/// Must the response end after the header block?
+///
+/// Not `Request::header_only()`: nginx has a 16-bit field right before the flags
+/// of `ngx_http_request_t`, and bindgen misplaces the flags behind it by two bits
+/// ("header only" reads "pipelined"). Do not use the request's generated flag
+/// accessors at all. The other header-only case, 204, has no body to begin with.
+fn is_head(r: &Request) -> bool {
+    let raw = r as *const Request as *const ngx_http_request_t;
+    unsafe { (*raw).method == NGX_HTTP_HEAD as ngx_uint_t }
 }
 
 fn send_body(
     r: &mut Request,
     status: HTTPStatus,
     content_type: &str,
-    body: &[u8],
+    parts: &[Part<'_>],
     headers: &[(&str, &str)],
-    copy_body: bool,
 ) -> Status {
+    // An error status here makes the caller finalize with it: nginx then
+    // answers, and closes the connection it can no longer keep in step.
+    let rc = discard_request_body(r);
+    if rc != Status::NGX_OK {
+        return rc;
+    }
+    let length: usize = parts.iter().map(|part| part.bytes().len()).sum();
     r.set_status(status);
-    r.set_content_length_n(body.len());
+    r.set_content_length_n(length);
     if !set_content_type(r, content_type) {
         return Status::NGX_ERROR;
     }
@@ -145,64 +201,83 @@ fn send_body(
     // note: observed on the /verify 400 path (2026-07); every error/redirect
     // response therefore carries at least a tiny body.
     let rc = r.send_header();
-    if rc != Status::NGX_OK || r.header_only() || body.is_empty() {
+    if rc != Status::NGX_OK || is_head(r) || length == 0 {
         return rc;
     }
 
-    let pool = r.pool();
-    let buf = if copy_body {
-        let Some(mut buf) = pool.create_buffer(body.len()) else {
-            return Status::NGX_ERROR;
-        };
-        let raw = buf.as_ngx_buf_mut();
-        unsafe {
-            ptr::copy_nonoverlapping(body.as_ptr(), (*raw).pos, body.len());
-            (*raw).last = (*raw).pos.add(body.len());
-        }
-        raw
-    } else {
-        let raw = pool.calloc_type::<ngx::ffi::ngx_buf_t>();
-        if raw.is_null() {
+    let mut chain: Vec<ngx_chain_t> = Vec::with_capacity(parts.len());
+    for part in parts.iter().filter(|part| !part.bytes().is_empty()) {
+        let buf = body_buffer(r, part);
+        if buf.is_null() {
             return Status::NGX_ERROR;
         }
-        unsafe {
-            let data = body.as_ptr().cast_mut();
-            (*raw).start = data;
-            (*raw).pos = data;
-            (*raw).last = data.add(body.len());
-            (*raw).end = (*raw).last;
-            // nginx filters must treat the shared bytes as read-only. Only
-            // this request's buffer metadata may be advanced or replaced.
-            (*raw).set_memory(1);
-        }
-        raw
+        chain.push(ngx_chain_t {
+            buf,
+            next: ptr::null_mut(),
+        });
+    }
+    for index in 1..chain.len() {
+        chain[index - 1].next = &raw mut chain[index];
+    }
+    let Some(last) = chain.last() else {
+        return Status::NGX_ERROR;
     };
     unsafe {
-        (*buf).set_last_buf(1);
-        (*buf).set_last_in_chain(1);
+        (*last.buf).set_last_buf(1);
+        (*last.buf).set_last_in_chain(1);
     }
-
-    let mut chain = ngx_chain_t {
-        buf,
-        next: ptr::null_mut(),
-    };
-    r.output_filter(&mut chain)
+    // Filters copy the links they keep, so the chain itself may live here.
+    r.output_filter(&mut chain[0])
 }
 
-/// Send an immutable body without copying it into the request pool.
+/// The nginx buffer for one body part; null when the pool is exhausted.
+fn body_buffer(r: &mut Request, part: &Part<'_>) -> *mut ngx_buf_t {
+    let pool = r.pool();
+    match part {
+        Part::Copied(body) => {
+            let Some(mut buf) = pool.create_buffer(body.len()) else {
+                return ptr::null_mut();
+            };
+            let raw = buf.as_ngx_buf_mut();
+            unsafe {
+                ptr::copy_nonoverlapping(body.as_ptr(), (*raw).pos, body.len());
+                (*raw).last = (*raw).pos.add(body.len());
+            }
+            raw
+        }
+        Part::Shared(body) => {
+            let raw = pool.calloc_type::<ngx_buf_t>();
+            if !raw.is_null() {
+                unsafe {
+                    let data = body.as_ptr().cast_mut();
+                    (*raw).start = data;
+                    (*raw).pos = data;
+                    (*raw).last = data.add(body.len());
+                    (*raw).end = (*raw).last;
+                    // nginx filters must treat the shared bytes as read-only. Only
+                    // this request's buffer metadata may be advanced or replaced.
+                    (*raw).set_memory(1);
+                }
+            }
+            raw
+        }
+    }
+}
+
+/// Send a body whose [`Part::Shared`] pieces are not copied into the request pool.
 ///
 /// # Safety
-/// `body` must remain valid and immutable until nginx finishes the request,
+/// Shared pieces must remain valid and immutable until nginx finishes the request,
 /// including buffered/asynchronous output. Callers use configuration-pool
 /// templates (whose cycle outlives the request) or the static embedded solver.
-pub unsafe fn send_cached_and_finish(
+pub unsafe fn send_shared_and_finish(
     r: &mut Request,
     status: HTTPStatus,
     content_type: &str,
-    body: &[u8],
+    parts: &[Part<'_>],
     headers: &[(&str, &str)],
 ) -> Status {
-    let rc = send_body(r, status, content_type, body, headers, false);
+    let rc = send_body(r, status, content_type, parts, headers);
     let raw = r as *mut Request as *mut ngx_http_request_t;
     ngx_http_finalize_request(raw, rc.0);
     Status::NGX_DONE

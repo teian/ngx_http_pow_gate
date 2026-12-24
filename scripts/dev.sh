@@ -9,6 +9,7 @@
 #   ./scripts/dev.sh down     # stop + remove
 #
 #   DEV_PORT=9090 ./scripts/dev.sh up          # different host port
+#   DEV_BIND=0.0.0.0 ./scripts/dev.sh up       # reachable from other machines
 #   DEV_TARGET=nginx-smoke-alpine ./scripts/dev.sh up   # musl build
 set -euo pipefail
 cd "$(dirname "$0")/.."

@@ -48,14 +48,15 @@ pub const SOLVER_JS: &[u8] = include_bytes!(concat!(
 ));
 
 /// An immutable cache key must change for every byte change, including local
-/// builds that keep the package version. Protocol responses remain no-store.
+/// builds that keep the package version. The content hash alone does that; the
+/// version stays out, since every client sees this URL and each release is built
+/// for two particular nginx versions. Protocol responses remain no-store.
 fn solver_query() -> &'static str {
     use sha2::{Digest, Sha256};
     static QUERY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     QUERY.get_or_init(|| {
         format!(
-            "v={}-{}",
-            env!("CARGO_PKG_VERSION"),
+            "v={}",
             pow_gate_core::codec::b64url(&Sha256::digest(SOLVER_JS))
         )
     })
@@ -282,7 +283,7 @@ pub fn route_internal(
             crate::observability::record(r, "asset", "solver", 0);
             serve_solver(r)
         }
-        b"verify" => crate::engine::pow::verify_solution(r),
+        b"verify" => crate::engine::pow::verify_solution(r, cfg, required),
         b"status" => status(r, cfg, required),
         b"pass" => crate::engine::nojs::pass(r, cfg, nojs_template, required),
         b"trap" => trap(r),

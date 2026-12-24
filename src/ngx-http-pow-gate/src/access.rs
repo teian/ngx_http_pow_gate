@@ -2,6 +2,9 @@
 //! allow / deny / challenge decision.
 //!
 //! Decision order (first match wins):
+//!   -  decision == deny, unless the client is trusted → 403, or the status the
+//!      decision names. Before the internal routes: a denied client is offered no
+//!      challenge, so it has no business with them either
 //!   0. internal `{endpoint}*` route → handled here (bypasses the gate; the
 //!      decision is still evaluated first so `/challenge` issues the
 //!      difficulty the decision demands). The prefix belongs to the module: an
@@ -9,10 +12,9 @@
 //!   1. gate disabled            → DECLINED (pass straight to upstream)
 //!   2. trusted network (`geo`)  → DECLINED
 //!   3. decision == allow        → DECLINED
-//!   4. decision == deny[:code]  → 403, or the status the decision names
-//!   5. decision == verify:<n>   → run verifier; pass if it confirms the bot
-//!   6. valid clearance cookie   → DECLINED
-//!   7. otherwise                → serve the challenge page (200): the JS
+//!   4. decision == verify:<n>   → run verifier; pass if it confirms the bot
+//!   5. valid clearance cookie   → DECLINED
+//!   6. otherwise                → serve the challenge page (200): the JS
 //!      PoW page, or the no-JS meta-refresh page on `challenge:nojs`. A
 //!      data-carrying method (POST, PUT, …) is captured into that page first
 //!      ([`crate::replay`]) so the solver can re-issue it after clearance.
@@ -23,7 +25,8 @@
 use ngx::core::Status;
 use ngx::ffi::{
     ngx_array_push, ngx_conf_t, ngx_http_complex_value_t, ngx_http_core_main_conf_t,
-    ngx_http_handler_pt, ngx_http_phases_NGX_HTTP_ACCESS_PHASE, ngx_http_request_t, ngx_int_t,
+    ngx_http_finalize_request, ngx_http_handler_pt, ngx_http_phases_NGX_HTTP_ACCESS_PHASE,
+    ngx_http_request_t, ngx_int_t,
 };
 use ngx::http::{HttpModule, HttpModuleConfExt, NgxHttpCoreModule, Request};
 use std::borrow::Cow;
@@ -67,6 +70,12 @@ ngx::http_request_handler!(pow_gate_access, |request: &mut Request| {
     };
     record(request, "challenge", "no_clearance", difficulty);
 
+    if let Decision::Deny { status } = decision {
+        if !is_trusted(request, location_conf.trusted) {
+            return deny(request, status);
+        }
+    }
+
     // 0. internal endpoints (challenge / solver.js / verify / pass) bypass the gate.
     // Compared as bytes: the decoded path is whatever the client percent-encoded.
     let uri = unsafe { as_bytes(&(*raw).uri) };
@@ -93,7 +102,6 @@ ngx::http_request_handler!(pow_gate_access, |request: &mut Request| {
             record(request, "bypass", "allow", difficulty);
             return Status::NGX_DECLINED;
         }
-        Decision::Deny { status } => return deny(request, status),
         Decision::Verify(name) => {
             if let Some(ip) = runtime::client_ip(request) {
                 let (allowed, reason) = verifier_result(name, ip);
@@ -109,6 +117,8 @@ ngx::http_request_handler!(pow_gate_access, |request: &mut Request| {
             }
             // spoofed UA / unknown IP -> fall through to challenge
         }
+        // Refused above, unless trusted, and those have returned as well.
+        Decision::Deny { .. } => {}
         Decision::Challenge { .. } | Decision::ChallengeNoJs { .. } => {}
     }
 
@@ -215,10 +225,16 @@ fn is_trusted(r: &Request, cv: *mut ngx_http_complex_value_t) -> bool {
 /// `pow_gate_decision deny` lands here: refuse the request outright, with 403
 /// or the status a `deny:<status>` decision names. 444 is nginx's "close the
 /// connection without a response".
+///
+/// Finalizes the request itself. A 401 or 403 that is merely returned is one vote
+/// under nginx's `satisfy any`, which an `allow` rule or a login of the same
+/// location then overrules.
 fn deny(r: &mut Request, status: u16) -> Status {
     crate::response::no_store(r);
     record(r, "deny", "policy", 0);
-    Status(status as ngx_int_t)
+    let raw = r as *mut Request as *mut ngx_http_request_t;
+    unsafe { ngx_http_finalize_request(raw, status as ngx_int_t) };
+    Status::NGX_DONE
 }
 
 /// Largest accepted `pow_gate_difficulty_scale` value.

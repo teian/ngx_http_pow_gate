@@ -65,11 +65,10 @@ static mut ZONE: *mut ngx_shm_zone_t = ptr::null_mut();
 // the same cycle initialisation. Workers never use it.
 static mut STATE_FILE: Option<String> = None;
 
-/// Restore the issuer from `path`, or create the file with a new one. The
-/// flag says whether it was restored. Any other condition — unreadable,
-/// malformed, not writable — is an error: starting with a silently different
+/// The issuer stored in `path`, `None` when there is no such file. Anything else
+/// — unreadable, malformed — is an error: starting with a silently different
 /// issuer would drop every clearance, which is what the directive is for.
-fn load_or_create_issuer(path: &str) -> Result<([u8; 32], bool), String> {
+fn read_issuer(path: &str) -> Result<Option<[u8; 32]>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
             let text = text.trim();
@@ -81,16 +80,35 @@ fn load_or_create_issuer(path: &str) -> Result<([u8; 32], bool), String> {
                 *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
                     .map_err(|_| format!("{path:?} is not a pow_gate state file"))?;
             }
-            Ok((issuer, true))
+            Ok(Some(issuer))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let issuer = pow_gate_core::redemption::issuer()
-                .ok_or_else(|| "no OS entropy for the store identity".to_owned())?;
-            write_issuer(path, &issuer)?;
-            Ok((issuer, false))
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("cannot read {path:?}: {error}")),
     }
+}
+
+/// Restore the issuer from `path`, or create the file with a new one. The flag
+/// says whether it was restored.
+///
+/// `nginx -t` also comes here, with a store that dies with it. It must not leave
+/// that store's identity behind: the reload that follows would find the file and
+/// take it for its own, and the next restart would drop every clearance. A test
+/// run only proves that the file could be written.
+fn load_or_create_issuer(path: &str) -> Result<([u8; 32], bool), String> {
+    if let Some(issuer) = read_issuer(path)? {
+        return Ok((issuer, true));
+    }
+    let issuer = pow_gate_core::redemption::issuer()
+        .ok_or_else(|| "no OS entropy for the store identity".to_owned())?;
+    if unsafe { ngx_test_config } != 0 {
+        let probe = format!("{path}.test");
+        write_issuer(&probe, &issuer)?;
+        std::fs::remove_file(&probe)
+            .map_err(|error| format!("cannot remove {probe:?}: {error}"))?;
+    } else {
+        write_issuer(path, &issuer)?;
+    }
+    Ok((issuer, false))
 }
 
 /// Write-then-rename, owner-only: a crash never leaves a truncated file.
@@ -173,14 +191,19 @@ unsafe extern "C" fn init_zone(zone: *mut ngx_shm_zone_t, old: *mut c_void) -> n
     let state_file = (*(&raw const STATE_FILE)).as_deref();
     if !old.is_null() {
         (*zone).data = old;
-        // The directive was added by this reload: the running store already
-        // has an issuer, so record that one for the next restart.
+        // The running store's issuer is the one all current clearances carry, so
+        // it is the one to restore after the next restart. The file lacks it when
+        // the directive was added by this reload, and holds another one when some
+        // other nginx process created it (`nginx -t` of earlier versions did).
         if let Some(path) = state_file {
-            if !std::path::Path::new(path).exists() {
-                if let Err(error) = write_issuer(path, &(*old.cast::<State>()).issuer) {
-                    eprintln!("[pow_gate] pow_gate_state_file: {error}");
-                    return Status::NGX_ERROR.0 as ngx_int_t;
-                }
+            let issuer = &(*old.cast::<State>()).issuer;
+            let recorded = read_issuer(path).and_then(|stored| match stored {
+                Some(stored) if stored == *issuer => Ok(()),
+                _ => write_issuer(path, issuer),
+            });
+            if let Err(error) = recorded {
+                eprintln!("[pow_gate] pow_gate_state_file: {error}");
+                return Status::NGX_ERROR.0 as ngx_int_t;
             }
         }
         return Status::NGX_OK.0 as ngx_int_t;

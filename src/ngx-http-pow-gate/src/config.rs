@@ -87,6 +87,34 @@ unsafe fn merge_str(conf: &mut ngx_str_t, prev: &ngx_str_t, default: &'static [u
     }
 }
 
+/// Like [`merge_str`] for a setting whose empty value means something: `""` set
+/// here ends inheritance, as with nginx's own strings. nginx leaves `data` null
+/// only when the directive is absent.
+#[inline]
+unsafe fn merge_optional_str(conf: &mut ngx_str_t, prev: &ngx_str_t) {
+    if conf.data.is_null() {
+        conf.len = prev.len;
+        conf.data = prev.data;
+    }
+}
+
+/// Browsers discard a cookie whose name promises more than its attributes keep
+/// (`__Secure-`, `__Host-`), so nobody could ever hold a clearance. They compare
+/// the prefix without regard to case.
+fn cookie_prefix_error(name: &str, domain: &str, path: &str, secure: bool) -> Option<&'static str> {
+    let name = name.to_ascii_lowercase();
+    if name.starts_with("__secure-") && !secure {
+        return Some("a \"__Secure-\" cookie name needs pow_gate_cookie_secure on");
+    }
+    if name.starts_with("__host-") && !(secure && domain.is_empty() && path == "/") {
+        return Some(
+            "a \"__Host-\" cookie name needs pow_gate_cookie_secure on, pow_gate_cookie_path / \
+             and no pow_gate_cookie_domain",
+        );
+    }
+    None
+}
+
 // ───────────────────────── per-location configuration ─────────────────────────
 //
 // nginx creates one of these per location and MERGES parent into child, which is
@@ -631,8 +659,8 @@ pub extern "C" fn merge_location_conf(
         merge_ptr(&mut conf.decision, prev.decision);
         merge_ptr(&mut conf.difficulty_scale, prev.difficulty_scale);
         merge_ptr(&mut conf.weights, prev.weights);
-        merge_str(&mut conf.page_path, &prev.page_path, b"");
-        merge_str(&mut conf.nojs_page_path, &prev.nojs_page_path, b"");
+        merge_optional_str(&mut conf.page_path, &prev.page_path);
+        merge_optional_str(&mut conf.nojs_page_path, &prev.nojs_page_path);
 
         merge_uint(&mut conf.difficulty, prev.difficulty, 50000);
         merge_uint(&mut conf.ipv4_prefix, prev.ipv4_prefix, 32);
@@ -663,7 +691,7 @@ pub extern "C" fn merge_location_conf(
 
         merge_str(&mut conf.cookie_name, &prev.cookie_name, b"pow_clearance");
         merge_flag(&mut conf.cookie_scope_suffix, prev.cookie_scope_suffix, 1);
-        merge_str(&mut conf.cookie_domain, &prev.cookie_domain, b"");
+        merge_optional_str(&mut conf.cookie_domain, &prev.cookie_domain);
         merge_str(&mut conf.cookie_path, &prev.cookie_path, b"/");
         merge_str(&mut conf.cookie_samesite, &prev.cookie_samesite, b"Lax");
         merge_flag(&mut conf.cookie_secure, prev.cookie_secure, 1 /* on */);
@@ -679,23 +707,21 @@ pub extern "C" fn merge_location_conf(
             0, /* off */
         );
 
+        let same_site = crate::response::as_str(&conf.cookie_samesite).to_ascii_lowercase();
+        // As `build_set_cookie` decides it.
+        let secure = conf.cookie_secure != 0 || conf.cookie_partitioned != 0 || same_site == "none";
         let base = crate::response::as_str(&conf.cookie_name);
         let name = if conf.cookie_scope_suffix != 0 {
             let domain = crate::response::as_str(&conf.cookie_domain)
                 .trim_start_matches('.')
                 .to_ascii_lowercase();
-            let same_site = crate::response::as_str(&conf.cookie_samesite).to_ascii_lowercase();
             let ipv4_prefix = conf.ipv4_prefix.to_string();
             let ipv6_prefix = conf.ipv6_prefix.to_string();
             let mut fields = vec![
                 domain.as_str(),
                 crate::response::as_str(&conf.cookie_path),
                 same_site.as_str(),
-                if conf.cookie_secure != 0 || conf.cookie_partitioned != 0 || same_site == "none" {
-                    "secure"
-                } else {
-                    "http"
-                },
+                if secure { "secure" } else { "http" },
                 if conf.cookie_httponly != 0 {
                     "httponly"
                 } else {
@@ -758,6 +784,15 @@ pub extern "C" fn merge_location_conf(
                 .any(|value| crate::response::text(value).is_none())
             {
                 eprintln!("[pow_gate] directive values must be valid UTF-8");
+                return NGX_CONF_ERROR;
+            }
+            if let Some(message) = cookie_prefix_error(
+                base,
+                crate::response::as_str(&conf.cookie_domain),
+                crate::response::as_str(&conf.cookie_path),
+                secure,
+            ) {
+                eprintln!("[pow_gate] {message}: browsers would discard the clearance");
                 return NGX_CONF_ERROR;
             }
             for value in [conf.trusted, conf.decision, conf.difficulty_scale] {

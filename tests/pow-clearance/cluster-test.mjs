@@ -51,7 +51,7 @@ async function start(name, ns = namespace, extra = '', password = '', address = 
   http2 on;
   pow_gate_hmac_key_file ${root}/key; pow_gate_cookie_secure off; pow_gate_difficulty 500;
   pow_gate_redis { address ${address}; namespace ${ns}; epoch_file ${root}/epoch; ${extra} ${password} }
-  map $http_user_agent $decision { default challenge; nojs-test challenge:nojs:1; }
+  map $http_user_agent $decision { default challenge; nojs-test challenge:nojs:1; nojs-slow challenge:nojs:20; }
   server { listen 127.0.0.1:${port};
    location / { pow_gate on; pow_gate_decision $decision; root ${root}; try_files /index.html =404; }
    location = /other-policy { pow_gate on; pow_gate_policy other; root ${root}; try_files /index.html =404; }
@@ -106,6 +106,10 @@ async function ready(node) {
 try {
  writeFileSync(join(root, 'key'), 'isolated-cluster-known-secret-key-32-bytes');
  writeFileSync(join(root, 'index.html'), 'upstream-content');
+ // This suite pauses the primary and changes its memory limit. Data in it, other than
+ // what this and the HTTP/3 suite leave, means it belongs to somebody.
+ const foreign = (await redis('KEYS', '*')).filter(key => !/^powgate:\{(test|h3)_[0-9a-f]{16}\}:/.test(key));
+ assert.equal(foreign.length, 0, `the Redis at ${redisAddress} is in use; start a disposable one and set POW_REDIS`);
  execFileSync('python3', ['scripts/redis-epoch.py', '--address', redisAddress, '--namespace', namespace, '--output', join(root, 'epoch')]);
  const epoch = readFileSync(join(root, 'epoch'), 'utf8').trim();
  const a = await start('a'), b = await start('b'); await ready(a); await ready(b);
@@ -188,6 +192,26 @@ try {
  assert.equal((await verify(ambiguous, committed)).status, 503);
  assert.equal((await verify(b, committed)).status, 409);
  console.log('ok: fragmented RESP and lost Redis acceptance replies fail closed without undoing markers');
+ // While Redis is away nothing is issued, and no submission is even read.
+ const link = new Set();
+ const relay = createServer(client => {
+  const upstream = createConnection({host: redisHost, port: Number(redisPort)});
+  for (const [one, other] of [[client, upstream], [upstream, client]]) { link.add(one); one.pipe(other); one.on('error', () => other.destroy()); one.on('close', () => { link.delete(one); other.destroy(); }); }
+ });
+ await new Promise(r => relay.listen(0, '127.0.0.1', r));
+ const cutOff = await start('cut-off', namespace, '', '', '127.0.0.1:' + relay.address().port); await ready(cutOff);
+ const early = (await send(cutOff, 'GET', '/', null, { 'User-Agent': 'nojs-slow' })).text.match(/(\/\.pow\/pass\?t=[^"\s<>]+)/)[1];
+ relay.close(); for (const socket of link) socket.destroy();
+ await delay(2700);
+ const tooEarly = await send(cutOff, 'GET', early, null, { 'User-Agent': 'nojs-slow' });
+ assert.equal(tooEarly.status, 503, 'a grant was renewed while its store was away');
+ const unread = await new Promise((done, failed) => {
+  const socket = createConnection({host: '127.0.0.1', port: Number(new URL(cutOff.base).port)}, () => socket.write(`POST /.pow/verify HTTP/1.1\r\nHost: x\r\nUser-Agent: ${ua}\r\nContent-Length: 100\r\n\r\n`));
+  socket.setTimeout(700, () => { socket.destroy(); done('waits for the body'); });
+  socket.once('data', data => { socket.destroy(); done(data.toString().split('\r\n')[0]); }); socket.on('error', failed);
+ });
+ assert.match(unread, /^HTTP\/1.1 503 /);
+ console.log('ok: a missing Redis stops grants and submissions at the door');
  // One client can neither make Redis work for a token it already spent, nor
  // take every slot, nor cost a TCP connection per redemption.
  const frugal = await start('frugal'); await ready(frugal);

@@ -85,25 +85,30 @@ fn verified(
                     Some(x) => x,
                     None => return false,
                 };
-                let Some(path) = runtime::path(r) else {
-                    return false;
-                };
-                match proof::check(
-                    cleared.public_key(),
-                    runtime::method(r),
-                    path,
-                    ts,
-                    &sig,
-                    now,
-                    cfg.proof_skew,
-                ) {
-                    proof::ProofCheck::Valid => true,
-                    proof::ProofCheck::Skewed => {
-                        skewed.set(true);
-                        false
+                // Signed is either nginx's decoded path or the path as sent. The
+                // latter differs for percent-encoded characters, and after nginx
+                // rewrote or redirected this very request.
+                let (path, requested) = (runtime::path(r), runtime::requested_path(r));
+                let candidates = [path, requested.filter(|_| requested != path)];
+                for path in candidates.into_iter().flatten() {
+                    match proof::check(
+                        cleared.public_key(),
+                        runtime::method(r),
+                        path,
+                        ts,
+                        &sig,
+                        now,
+                        cfg.proof_skew,
+                    ) {
+                        proof::ProofCheck::Valid => return true,
+                        proof::ProofCheck::Skewed => {
+                            skewed.set(true);
+                            return false;
+                        }
+                        proof::ProofCheck::Invalid => {}
                     }
-                    proof::ProofCheck::Invalid => false,
                 }
+                false
             }
             // No proof header. Accept on the cookie alone unless this request could
             // have carried one (fetch/XHR) and the requirement is on.

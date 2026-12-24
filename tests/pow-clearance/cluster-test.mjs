@@ -101,7 +101,10 @@ async function submission(node) {
 const verify = (node, body) => send(node, 'POST', '/.pow/verify', body);
 async function ready(node) {
  const until = Date.now() + 6000;
- while ((await send(node, 'GET', '/.pow/challenge', null, { 'X-Pow-Key': pk })).status !== 200) { assert(Date.now() < until, 'cluster did not become ready'); await delay(50); }
+ // Each worker reaches Redis by itself, and one without it answers 503 to everything.
+ // A batch of parallel connections spreads over all of them; a single one does not.
+ const probe = () => Promise.all(Array.from({ length: 32 }, () => send(node, 'GET', '/.pow/challenge', null, { 'X-Pow-Key': pk })));
+ while ((await probe()).some(response => response.status !== 200)) { assert(Date.now() < until, 'cluster did not become ready'); await delay(50); }
 }
 try {
  writeFileSync(join(root, 'key'), 'isolated-cluster-known-secret-key-32-bytes');

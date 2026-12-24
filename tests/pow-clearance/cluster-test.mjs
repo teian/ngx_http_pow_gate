@@ -99,12 +99,18 @@ async function submission(node) {
  return { ...ch, nonce, pubkey: pk, signature: b64(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, new TextEncoder().encode('pow-gate-redeem-v2 ' + ch.token))) };
 }
 const verify = (node, body) => send(node, 'POST', '/.pow/verify', body);
+const workersOf = node => readFileSync(`/proc/${node.pid}/task/${node.pid}/children`, 'utf8').trim().split(' ').map(Number);
+// Each worker reaches Redis by itself, and one without it answers 503 to everything.
+// So wait until every worker has issued a challenge since this call; nginx logs that
+// with the worker's pid. Which worker takes a connection is up to the kernel.
 async function ready(node) {
- const until = Date.now() + 6000;
- // Each worker reaches Redis by itself, and one without it answers 503 to everything.
- // A batch of parallel connections spreads over all of them; a single one does not.
- const probe = () => Promise.all(Array.from({ length: 32 }, () => send(node, 'GET', '/.pow/challenge', null, { 'X-Pow-Key': pk })));
- while ((await probe()).some(response => response.status !== 200)) { assert(Date.now() < until, 'cluster did not become ready'); await delay(50); }
+ const until = Date.now() + 10000, log = () => readFileSync(join(node.prefix, 'error.log'), 'utf8'), start = log().length;
+ for (;;) {
+  await Promise.all(Array.from({ length: 16 }, () => send(node, 'GET', '/.pow/challenge', null, { 'X-Pow-Key': pk })));
+  const issued = new Set(Array.from(log().slice(start).matchAll(/\[info\] (\d+)#\d+: \*\d+ pow_gate result=issued/g), match => Number(match[1])));
+  if (workersOf(node).every(pid => issued.has(pid))) return;
+  assert(Date.now() < until, 'cluster did not become ready'); await delay(50);
+ }
 }
 try {
  writeFileSync(join(root, 'key'), 'isolated-cluster-known-secret-key-32-bytes');
@@ -237,7 +243,6 @@ try {
  console.log(`ok: 300 replays cost ${evals} Redis calls, 60 redemptions ${opened} connections`);
  // A client that resets right after its request must not keep its connection.
  // Sockets held by the workers, without those connected to Redis.
- const workersOf = node => readFileSync(`/proc/${node.pid}/task/${node.pid}/children`, 'utf8').trim().split(' ').map(Number);
  const open = node => workersOf(node).reduce((sum, pid) => {
   const toRedis = new Set(readFileSync(`/proc/${pid}/net/tcp`, 'utf8').split('\n').slice(1).map(line => line.trim().split(/\s+/))
    .filter(fields => fields[2]?.endsWith(':' + Number(redisPort).toString(16).toUpperCase().padStart(4, '0'))).map(fields => `socket:[${fields[9]}]`));

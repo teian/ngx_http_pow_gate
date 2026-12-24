@@ -160,7 +160,10 @@ fn spawn_refresher(v: Arc<Verifier>) {
                 .unwrap_or_default()
                 .subsec_nanos() as u64
                 ^ std::process::id() as u64;
-            std::thread::sleep(v.refresh.mul_f64(0.9 + (sample % 201) as f64 / 1000.0));
+            let pause = v.refresh.mul_f64(0.9 + (sample % 201) as f64 / 1000.0);
+            // Fetch again before the snapshots expire, even when the jitter or a
+            // refresh time close to the deadline would have it later.
+            std::thread::sleep(pause.min(v.max_stale.mul_f64(0.9)));
         }
     });
 }
@@ -499,6 +502,15 @@ unsafe fn register(b: Builder, cf: *mut ngx_conf_t, main: *mut MainConf) -> bool
         (*cleanup).handler = Some(drop_configured);
     }
     let map = &mut *((*main).verifiers as *mut HashMap<String, Arc<Verifier>>);
+    if map.contains_key(&b.name) {
+        // The last one would silently decide whom "verify:<name>" admits.
+        eprintln!(
+            "[pow_gate] pow_gate_verifier {:?} is already defined; rename or remove one of \
+             the blocks (rules/verifiers.conf defines some, too)",
+            b.name
+        );
+        return false;
+    }
     map.insert(b.name, v);
     true
 }

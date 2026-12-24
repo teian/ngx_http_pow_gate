@@ -603,6 +603,16 @@ unsafe extern "C" fn read(event: *mut ngx_event_t) {
         loop {
             match redis::reply(&(*job).input) {
                 Ok(Some((reply, used))) => {
+                    // An answer to a command that is not out yet answers nothing.
+                    let asked = if (*job).auth {
+                        (*job).auth_length
+                    } else {
+                        (*job).output.len()
+                    };
+                    if (*job).sent < asked {
+                        complete(job, Outcome::Full, false);
+                        return;
+                    }
                     (*job).input.drain(..used);
                     if (*job).auth {
                         if reply != Reply::Ok {

@@ -86,8 +86,18 @@ pub fn issue_challenge(r: &mut Request, cfg: &Cfg, required: Assurance, scale: u
 
 /// `POST {endpoint}verify` → read the body asynchronously, then verify in
 /// [`verify_body`]. Returns `NGX_DONE` so the phase engine waits for the body.
-pub fn verify_solution(r: &mut Request) -> Status {
+///
+/// What would refuse every submission is checked before the body is read. The
+/// callback checks again: a slow body leaves time for any of it to change.
+pub fn verify_solution(r: &mut Request, cfg: &Cfg, required: Assurance) -> Status {
+    if !cfg.key_ok || (crate::cluster::enabled() && !crate::cluster::available()) {
+        crate::observability::record(r, "error", "redemption_unavailable", 0);
+        return HTTPStatus::SERVICE_UNAVAILABLE.into();
+    }
     crate::observability::record(r, "rejected", "invalid_submission", 0);
+    if !matches!(required, Assurance::Pow { .. }) {
+        return HTTPStatus::BAD_REQUEST.into();
+    }
     let raw: *mut ngx_http_request_t = r as *mut Request as *mut ngx_http_request_t;
     if unsafe { (*raw).headers_in.content_length_n } > VERIFY_LIMIT as i64 {
         return HTTPStatus::REQUEST_ENTITY_TOO_LARGE.into();

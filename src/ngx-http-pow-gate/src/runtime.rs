@@ -368,6 +368,14 @@ pub fn path(r: &Request) -> Option<&str> {
     unsafe { text(&(*raw).uri) }
 }
 
+/// The path as the client sent it: still percent-encoded, and unchanged by a
+/// rewrite or an internal redirect. A script can only sign this one.
+pub fn requested_path(r: &Request) -> Option<&str> {
+    let raw = r as *const Request as *const ngx_http_request_t;
+    let target = unsafe { text(&(*raw).unparsed_uri) }?;
+    target.split('?').next()
+}
+
 /// The declared request-body length, or `None` when there is none or nginx does
 /// not know it yet (`Transfer-Encoding: chunked` → `content_length_n == -1`).
 ///

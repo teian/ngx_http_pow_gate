@@ -54,7 +54,10 @@ function harness({ deviceOffsetSec = 0, serverNow = 1_800_000_000 } = {}) {
     enc: new TextEncoder(),
     b64url,
     setTimeout, clearTimeout, AbortController, URL, Headers, Object, Math, Number,
-    crypto: { subtle: { sign: async () => new Uint8Array(64) } },
+    crypto: { subtle: { sign: async (_algorithm, _key, message) => {
+      sandbox.onSign?.(new TextDecoder().decode(message));
+      return new Uint8Array(64);
+    } } },
   };
   // Scripted fetch: each call shifts one queued response.
   sandbox.window.fetch = async (input, init) => {
@@ -165,6 +168,22 @@ test("no retry loop and no replay of non-idempotent requests", async () => {
   const res = await post.sandbox.window.fetch("/api/data", { method: "POST", body: "x" });
   assert.equal(res.status, 403);
   assert.equal(post.t.fetches.length, 1, "POST not repeated");
+});
+
+test("the proof covers the path of whatever fetch() accepts", async () => {
+  const signed = [];
+  const { t, api, sandbox } = harness();
+  api.installProofFetch({});
+  const inputs = ["/a/b?q=1", new URL("https://example.test/a/b?q=1"), { url: "https://example.test/a/b", method: "GET" }, "https://example.test/a/b"];
+  for (const input of inputs) {
+    t.script.push({ status: 200 });
+    sandbox.onSign = (message) => signed.push(message);
+    await sandbox.window.fetch(input);
+  }
+  assert.deepEqual(signed.map((m) => m.split(" ").slice(0, 2).join(" ")), inputs.map(() => "GET /a/b"));
+  t.script.push({ status: 200 });
+  await sandbox.window.fetch(new URL("https://other.test/a"));
+  assert.equal(signed.length, inputs.length, "nothing is signed for another origin");
 });
 
 test("other errors pass through untouched", async () => {

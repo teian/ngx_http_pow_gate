@@ -99,6 +99,7 @@ jobs:
           python3 tests/pow-clearance/gzip-test.py "$POW_NGINX" "$POW_MODULE"
           python3 tests/pow-clearance/hardening-test.py "$POW_NGINX" "$POW_MODULE"
           python3 tests/pow-clearance/examples-test.py "$POW_NGINX" "$POW_MODULE"
+          node tests/pow-clearance/configuration-test.mjs
           node tests/pow-clearance/cluster-test.mjs
           python3 -m venv "$RUNNER_TEMP/http3-venv"
           "$RUNNER_TEMP/http3-venv/bin/pip" install -r tests/pow-clearance/http3-requirements.txt

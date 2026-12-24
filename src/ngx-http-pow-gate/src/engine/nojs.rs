@@ -22,8 +22,10 @@ use crate::response::{as_str, send_and_finish_with_headers};
 use crate::runtime::{self, Cfg};
 
 pub fn pass(r: &mut Request, cfg: &Cfg, nojs_template: &ngx_str_t, required: Assurance) -> Status {
-    // No usable HMAC key -> never mint anything (same stance as /verify).
-    if !cfg.key_ok {
+    // No usable HMAC key, or no store to redeem in -> never mint anything, not
+    // even a fresh grant for an early client (same stance as the page itself).
+    if !cfg.key_ok || (crate::cluster::enabled() && !crate::cluster::available()) {
+        crate::observability::record(r, "error", "issuer_unavailable", 0);
         return send_and_finish_with_headers(
             r,
             HTTPStatus::SERVICE_UNAVAILABLE,

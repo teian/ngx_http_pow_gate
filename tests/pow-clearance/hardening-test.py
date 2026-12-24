@@ -134,7 +134,8 @@ def check_paths(site):
     for agent in ('hardening', 'denied'):
         for path in ('/.pow/', '/.pow/x', '/.pow/x?a=1', '/.pow/..;/index.html', '/.pow/verify/', '/.pow//none'):
             status, _, body = site.ask('GET', path, {'User-Agent': agent})
-            assert (status, b'upstream-content' in body) == (404, False), f'{path} was not refused: {status}'
+            expected = 403 if agent == 'denied' else 404
+            assert (status, b'upstream-content' in body) == (expected, False), f'{path} was not refused: {status}'
     # A Host that is not text must be refused, by nginx or by the module.
     for host in ('\xc0.', '\xf0', 'a\xe2'):
         status = site.ask('GET', '/.pow/pass', {'Host': host, 'User-Agent': 'nojs'})[0]

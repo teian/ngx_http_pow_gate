@@ -408,7 +408,8 @@
       init = init || {};
       var target = null;
       try {
-        var url = new URL((typeof input === "string" ? input : input.url), location.href);
+        // A string, a Request, or anything that turns into a string, like a URL.
+        var url = new URL((input && typeof input === "object" && input.url) || String(input), location.href);
         if (url.origin === location.origin) {
           target = {
             method: (init.method || (typeof input !== "string" && input.method) || "GET").toUpperCase(),

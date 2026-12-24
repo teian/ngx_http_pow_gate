@@ -7,7 +7,7 @@ state = {'first': True, 'second': True, 'ip': '192.0.2.3'}
 class Feed(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def do_GET(self):
-        healthy = state['first' if self.path == '/first' else 'second']
+        healthy = state.get(self.path.strip('/'), True)
         self.send_response(200 if healthy else 503); self.end_headers()
         if healthy:
             ip = '192.0.2.0/24' if self.path == '/first' else '198.51.100.0/24'
@@ -29,7 +29,10 @@ http {{
    ip_ranges_url http://127.0.0.1:{server.server_port}/second;
    ip_ranges_refresh 1s; ip_ranges_max_stale 3s;
  }}
- server {{ listen 127.0.0.1:{port}; location / {{ pow_gate on; pow_gate_decision verify:feeds; root {root}; try_files /index.html =404; }} }}
+ # Accepted, and the jitter alone used to exceed the deadline every other time.
+ pow_gate_verifier tight {{ ip_ranges_url http://127.0.0.1:{server.server_port}/tight; ip_ranges_refresh 1s; ip_ranges_max_stale 1s; }}
+ server {{ listen 127.0.0.1:{port}; location / {{ pow_gate on; pow_gate_decision verify:feeds; root {root}; try_files /index.html =404; }}
+  location /tight/ {{ pow_gate on; pow_gate_decision verify:tight; root {root}; try_files /index.html =404; }} }}
 }}'''
     path = root/'nginx.conf'; path.write_text(config)
     for bad in ['0s', 'invalid', '18446744073709551615d']:
@@ -37,13 +40,20 @@ http {{
         assert subprocess.run([nginx,'-p',tmp+'/', '-c',str(path),'-t'], capture_output=True).returncode != 0
     path.write_text(config)
     subprocess.run([nginx,'-p',tmp+'/', '-c',str(path)], check=True)
-    def body(ip):
-        req=urllib.request.Request(f'http://127.0.0.1:{port}/', headers={'X-Test-IP':ip})
+    def body(ip, path='/'):
+        req=urllib.request.Request(f'http://127.0.0.1:{port}{path}', headers={'X-Test-IP':ip})
         with urllib.request.urlopen(req,timeout=2) as r: return r.read().decode()
     try:
         until=time.monotonic()+5
         while body('192.0.2.3') != 'upstream' or body('198.51.100.3') != 'upstream':
             assert time.monotonic()<until; time.sleep(.05)
+        until=time.monotonic()+3
+        while any(body('198.51.100.3', '/tight/') != 'upstream' for _ in range(8)):
+            assert time.monotonic()<until; time.sleep(.05)
+        until, gaps = time.monotonic()+6, 0
+        while time.monotonic()<until:
+            gaps += body('198.51.100.3', '/tight/') != 'upstream'; time.sleep(.01)
+        assert gaps == 0, f'a healthy feed went stale between two fetches ({gaps} challenged requests)'
         state['first']=False
         time.sleep(1.5)
         assert body('192.0.2.3')=='upstream', 'one failed refresh prematurely discarded a good feed'
@@ -51,7 +61,7 @@ http {{
         assert body('192.0.2.3')!='upstream', 'stale feed still trusted'
         assert body('198.51.100.3')=='upstream', 'failed source discarded healthy provider'
         assert 'feed_stale' in (root/'access.log').read_text()
-        print('ok: strict times, independent provider snapshots, bounded stale age, outcome logging')
+        print('ok: refresh before the deadline, strict times, independent provider snapshots, bounded stale age, outcome logging')
     finally:
         os.kill(int((root/'nginx.pid').read_text()),signal.SIGQUIT)
         time.sleep(.1)

@@ -44,7 +44,9 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 opener = urllib.request.build_opener(NoRedirect)
 
 
-def scenario(persist):
+def scenario(persist, adopt=None):
+    """`adopt` adds the directive to a running nginx: None, or what is in the
+    file's place by then ('nothing' or an 'unrelated' identity)."""
     with tempfile.TemporaryDirectory(prefix='pow-restart-') as temporary:
         root = Path(temporary)
         (root / 'logs').mkdir()
@@ -66,7 +68,7 @@ http {{
   access_log off;
   pow_gate_hmac_key_file {root}/hmac.key;
   pow_gate_cookie_secure off;
-  {f'pow_gate_state_file {state};' if persist else ''}
+  {f'pow_gate_state_file {state};' if persist and not adopt else ''}
   server {{
     listen 127.0.0.1:{port};
     location / {{
@@ -103,8 +105,32 @@ http {{
                 return response.code, (response.headers.get('Set-Cookie') or '').split(';')[0]
             raise AssertionError('redemption must not answer 2xx')
 
+        def adopt_state_file():
+            """Follow the documented steps: edit, nginx -t, reload."""
+            before = config.read_text()
+            config.write_text(before.replace('pow_gate_cookie_secure off;',
+                                             f'pow_gate_cookie_secure off; pow_gate_state_file {state};'))
+            if adopt == 'unrelated':
+                state.write_text('ab' * 32 + '\n')
+            check = subprocess.run([str(nginx), '-t', '-p', f'{root}/', '-c', str(config)], capture_output=True, text=True)
+            assert check.returncode == 0, check.stderr
+            if adopt == 'nothing':
+                assert not list(state.parent.iterdir()), f'nginx -t left {list(state.parent.iterdir())} behind'
+            os.kill(int(pid_file.read_text()), signal.SIGHUP)
+            poll(lambda: state.exists() and state.read_text() != 'ab' * 32 + '\n', 'the reload did not record the running store')
+
         start()
         try:
+            if adopt:
+                spent = grant()
+                time.sleep(1.1)
+                code, cookie = redeem(spent)
+                assert code == 302 and cookie, f'initial redemption failed ({code})'
+                adopt_state_file()
+                stop()
+                start()
+                assert 'upstream-content' in page(cookie), f'clearance lost after nginx -t, reload and restart ({adopt})'
+                return
             if persist:
                 mode = stat.S_IMODE(state.stat().st_mode)
                 assert mode == 0o600, f'state file mode {oct(mode)}'
@@ -143,4 +169,7 @@ http {{
 
 scenario(persist=True)
 scenario(persist=False)
-print('PASS: state file keeps clearances across a restart, refuses pre-restart grants, and is not required')
+scenario(persist=True, adopt='nothing')
+scenario(persist=True, adopt='unrelated')
+print('PASS: state file keeps clearances across a restart, also when a reload adds it, '
+      'refuses pre-restart grants, and is not required')

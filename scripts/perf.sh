@@ -15,7 +15,7 @@ docker build -f docker/Dockerfile --target nginx-smoke-debian -t pow-gate-nginx 
 
 echo "==> start nginx on :${PORT}"
 docker rm -f "$NAME" >/dev/null 2>&1 || true
-docker run -d --name "$NAME" -p "${PORT}:8080" pow-gate-nginx >/dev/null
+docker run -d --name "$NAME" -p "127.0.0.1:${PORT}:8080" pow-gate-nginx >/dev/null
 trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
 sleep 2
 

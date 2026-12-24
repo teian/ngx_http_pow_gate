@@ -206,8 +206,8 @@ Prepared HMAC key schedules reuse only key initialization, with a fresh cloned
 state for every authenticated message. Address/UA/policy and Redis issuer
 binding are still computed for every cleared request, so fencing remains live.
 
-The rendered solver URL includes the package version and a SHA-256 fingerprint
-of its contents. Only that exact URL has `Cache-Control: public,
+The rendered solver URL includes a SHA-256 fingerprint of the script's contents, but
+not the module version, which every client would see. Only that exact URL has `Cache-Control: public,
 max-age=31536000, immutable`, allowing the page and its workers to share the
 static script. Unversioned, obsolete or modified queries return the current
 script with `no-store`. Challenges, verification/status/pass responses and

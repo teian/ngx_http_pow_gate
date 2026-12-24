@@ -40,6 +40,7 @@ own code need `./scripts/dev.sh up` again.
 
 ```bash
 DEV_PORT=9090 ./scripts/dev.sh up                  # another host port
+DEV_BIND=0.0.0.0 ./scripts/dev.sh up               # reachable from other machines, e.g. a phone
 DEV_TARGET=nginx-smoke-alpine ./scripts/dev.sh up  # the musl build
 ```
 

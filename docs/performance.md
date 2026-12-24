@@ -384,7 +384,7 @@ SEC1 key forms. Module admission still requires canonical uncompressed keys.
 
 ## Browser transfer and nginx filters
 
-The solver URL contains the package version plus a SHA-256 content fingerprint.
+The solver URL contains a SHA-256 content fingerprint.
 Only that exact query has `public, max-age=31536000, immutable`. Unversioned,
 obsolete or modified queries return the current code with `no-store`.
 Challenge, verification/status/pass and error responses remain `no-store`.

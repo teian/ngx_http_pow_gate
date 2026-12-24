@@ -131,14 +131,15 @@ This is the exact branch logic in [`src/access.rs`](src/ngx-http-pow-gate/src/ac
 flowchart TD
     start([request enters ACCESS phase]) --> en{pow_gate on?}
     en -- no --> pass1[/NGX_DECLINED → upstream/]
-    en -- yes --> own{path under<br/>pow_gate_endpoint?}
+    en -- yes --> den{$pow_decision is deny,<br/>client not trusted?}
+    den -- yes --> forbid[/403, or the status it names/]
+    den -- no --> own{path under<br/>pow_gate_endpoint?}
     own -- yes --> route[/module route, or 404/]
     own -- no --> tr{trusted == 1?<br/>$pow_trusted via geo}
     tr -- yes --> pass2[/NGX_DECLINED → upstream/]
     tr -- no --> dec{$pow_decision?}
 
     dec -- allow --> pass3[/NGX_DECLINED → upstream/]
-    dec -- deny --> forbid[/403 Forbidden/]
     dec -- "verify:NAME" --> ver{verifier confirms IP?<br/>ip_ranges + FCrDNS}
     dec -- "challenge / empty" --> clr
 
@@ -339,7 +340,7 @@ cache rules instead of a fixed string. See
 The decision values understood by `pow_gate_decision`:
 
 - `allow` — let it through.
-- `deny` — `403`, no challenge. `deny:<status>` refuses with another 4xx/5xx
+- `deny` — `403`, no challenge, no access to the `/.pow/` routes. `deny:<status>` refuses with another 4xx/5xx
   status; `deny:444` closes the connection without a response.
 - `challenge` — must solve PoW at `pow_gate_difficulty` (the default for unknown
   clients; an empty or unparsable value is treated the same, so a `map` typo

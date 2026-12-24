@@ -377,8 +377,8 @@ ephemeral key for that challenge; integrations requiring later request proofs
 still need persistent key storage. See the browser regressions in
 [testing.md](testing.md).
 
-The rendered solver URL includes the package version and a SHA-256 fingerprint
-of its contents. Only that exact URL has `Cache-Control: public,
+The rendered solver URL includes a SHA-256 fingerprint of the script's contents, but
+not the module version, which every client would see. Only that exact URL has `Cache-Control: public,
 max-age=31536000, immutable`, allowing the page and its workers to share the
 static script. Unversioned, obsolete or modified queries return the current
 script with `no-store`. Challenges, verification/status/pass responses and

@@ -8,7 +8,7 @@ All of it is one stock nginx `map`; the gate only reads the result.
 | `$pow_decision` | Effect |
 | --- | --- |
 | `allow` | pass, no challenge |
-| `deny` | `403`, no challenge offered |
+| `deny` | `403`, no challenge offered, final |
 | `deny:<status>` | another 4xx/5xx status; `deny:444` closes the connection |
 | `challenge` | proof-of-work at `pow_gate_difficulty` |
 | `challenge:<N>` | proof-of-work at difficulty `N` for this client |
@@ -48,7 +48,7 @@ module ([examples/asn-policy.conf](https://github.com/teian/ngx_http_pow_gate/bl
 ```nginx
 map "$pow_network_tier:$http_user_agent" $pow_decision {
     default                        challenge;
-    ~*:(gptbot|bytespider|ccbot)   deny;
+    ~*:.*(gptbot|bytespider|ccbot) deny;
     ~^elevated:                    challenge:2000000;
 }
 ```
@@ -63,6 +63,7 @@ map $http_accept_language $w_no_language { default 0; "" 30; }
 map $http_user_agent      $w_tool        { default 0; ~*(python|curl|scrapy) 40; }
 
 map $pow_gate_score $pow_decision {
+    volatile;                           # ask again after an internal redirect
     default        challenge;
     "~^\d{3,}$"    deny;                # 100 and up
     ~^[5-9]\d$     challenge:2000000;   # 50–99

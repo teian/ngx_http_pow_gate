@@ -29,7 +29,7 @@ http {
 
 | File | Effect |
 | --- | --- |
-| `verifiers.conf` | defines the `search_engines`, `ai_search` and `ai_user_fetch` verifiers |
+| `verifiers.conf` | defines the `search_engines`, `ai_search` and `ai_user_fetch` verifiers; remove blocks of your own with these names |
 | `search-engines.map` | search-engine User-Agents → `verify:search_engines` |
 | `ai-crawlers.map` | AI training crawlers → `deny`; AI search indexes → verified; the rest → `challenge` |
 | `automation.map` | optional: HTTP libraries, headless browsers and empty User-Agents → `deny` |

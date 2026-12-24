@@ -220,7 +220,8 @@ is **volume-mounted**: tweak difficulty, cookies, decisions, or point
 `pow_gate_page` at a mounted custom page (see the commented lines there and in
 [docker-compose.dev.yml](../docker-compose.dev.yml)), then `./scripts/dev.sh reload`.
 Only module code changes need a rebuild (`./scripts/dev.sh up`). Knobs:
-`DEV_PORT=9090` for another host port, `DEV_TARGET=nginx-smoke-alpine` for the
+`DEV_PORT=9090` for another host port, `DEV_BIND=0.0.0.0` to reach the sandbox from
+other machines (it listens on `127.0.0.1` only), `DEV_TARGET=nginx-smoke-alpine` for the
 musl build.
 
 ---
@@ -348,6 +349,7 @@ python3 tests/pow-clearance/restart-test.py "$POW_NGINX" "$POW_MODULE"
 python3 tests/pow-clearance/feeds-test.py "$POW_NGINX" "$POW_MODULE"
 python3 tests/pow-clearance/hardening-test.py "$POW_NGINX" "$POW_MODULE"
 python3 tests/pow-clearance/examples-test.py "$POW_NGINX" "$POW_MODULE"
+node tests/pow-clearance/configuration-test.mjs
 npm ci --ignore-scripts --prefix tests/browser
 (cd tests/browser && npx playwright install chromium firefox)
 npm test --prefix tests/browser
@@ -371,6 +373,11 @@ capture rules and memory, the honeypot, per-client shares, and decisions across
 internal redirects. `examples-test.py` runs the example includes and checks whom
 their limits count as one client. Both need an nginx with the realip module.
 
+`configuration-test.mjs` covers settings that act together: `deny` under nginx's
+`satisfy any` and at the endpoints, the order relative to nginx's own access rules,
+explicitly empty values, cookie name prefixes, duplicate verifiers, and proofs for
+paths that nginx decodes or redirects.
+
 The feed suite runs two providers with independent failure/expiry and rejects
 zero/invalid/overflowing refresh times. The native suite runs the existing
 security, HTTP/2 streaming-body and handshake tests against the default local
@@ -387,7 +394,7 @@ docker rm -f pow-gate-test-redis
 
 `POW_REDIS` selects a numeric host:port (default `127.0.0.1:16379`). This suite
 changes global Redis memory configuration and deliberately pauses the primary;
-never point it at a shared/deployed service. It creates random test namespaces,
+never point it at a shared/deployed service. It stops if that Redis holds any data. It creates random test namespaces,
 cleans its own keys, and uses isolated nginx masters. It includes the existing
 security and HTTP/2 suites plus cross-node redemption races, no-JS, restart/reload,
 ACL authentication, OOM, clock high-water, queue/deadline limits, client aborts,

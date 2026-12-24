@@ -499,7 +499,10 @@ with reason.
 
 The cookie **base** name. The same name is used when *reading* the cookie on later
 requests, so changing it does not strand existing clients beyond one re-solve.
-Use this to avoid collisions or to obscure the mechanism. With
+Use this to avoid collisions or to obscure the mechanism. Browsers discard a cookie
+whose name starts with `__Secure-` or `__Host-` unless its attributes fit, so nginx
+refuses to start with such a mismatch: both need `Secure`, and `__Host-` also needs
+path `/` and no domain. With
 `pow_gate_cookie_scope_suffix on` (the default) the effective name is this base
 plus a scope-derived suffix — see
 [Scoped cookie names](#scoped-cookie-names-and-migration-050).
@@ -516,6 +519,10 @@ subdomains**:
 ```nginx
 pow_gate_cookie_domain .example.com;   # app.example.com + www.example.com share clearance
 ```
+
+A server that should not share sets `pow_gate_cookie_domain "";`, which ends the
+inheritance and makes its cookie host-only again. The same works for `pow_gate_page`
+and `pow_gate_nojs_page`, to return to the built-in page.
 
 Don't set a domain you don't control or a public suffix — browsers reject those.
 
@@ -598,7 +605,7 @@ Set-Cookie: gate_clearance=<token>; Path=/; Domain=.example.com; Max-Age=3600; S
 | Value                   | Effect                                                                 |
 | ----------------------- | ---------------------------------------------------------------------- |
 | `allow`                 | Pass to upstream. No challenge.                                        |
-| `deny`                  | `403 Forbidden`. No challenge offered.                                 |
+| `deny`                  | `403 Forbidden`. No challenge offered, and the routes under `pow_gate_endpoint` refuse the client too. Only `pow_gate_trusted` overrides it. |
 | `deny:<status>`         | Refuse with another status from 400 to 599, for example `deny:429` or `deny:410`. `deny:444` closes the connection without sending a response. A status outside that range denies with 403. |
 | `challenge`             | Must solve PoW at the configured difficulty (unless already cleared). The default. |
 | `challenge:<N>`         | Must solve PoW at difficulty `N` — per-client cost without a separate `location`. The issued difficulty is HMAC-bound into the challenge token, so a client cannot swap in an easier one. |
@@ -607,6 +614,17 @@ Set-Cookie: gate_clearance=<token>; Path=/; Domain=.example.com; Max-Age=3600; S
 | `challenge:nojs:<secs>` | Same, explicit wait (clamped to 1–30 s).                               |
 | `verify:<name>`         | Run `pow_gate_verifier <name>`; pass if it confirms the IP, else challenge. |
 | *(empty)*               | Treated as `challenge`.                                                |
+
+`deny` is final: nginx's `satisfy any` does not let an `allow` rule or a login of the
+same location overrule it. It must judge all requests of one client alike. A map
+that denies a script's `fetch` but not the page load of the same browser would show
+the challenge page and then refuse to hand out the challenge.
+
+`challenge:<N>` and `challenge:js` are absolute. They replace the location's
+`pow_gate_difficulty`, also when that is higher: with `challenge:js` in an inherited
+map, a location with `pow_gate_difficulty 2000000` still costs such a client nothing.
+Give an expensive path a decision map of its own if no client may go below a
+certain price there.
 
 `verify:<name>` that *fails* falls through to a challenge — it does **not** deny.
 That way a real client behind an odd UA still has a route through. Anything
@@ -666,7 +684,9 @@ Inner directives:
 A verifier passes a client if its IP is in the merged ranges **or** FCrDNS
 confirms it. Both are cache-backed; the request hot path never makes a network
 or DNS call. Refreshers run per worker (`init_process`). Define multiple blocks
-with different names for different bot classes.
+with different names for different bot classes. A name may be defined only once:
+nginx refuses to start on a second block, for example your own `search_engines` next
+to the one in [`rules/verifiers.conf`](../rules/verifiers.conf).
 
 `fcrdns_suffix` matches on a **DNS label boundary**, so `googlebot.com` accepts
 `crawl-1.googlebot.com` but rejects the look-alike `evilgooglebot.com`. A leading
@@ -859,7 +879,9 @@ The expiry check runs on every lookup even if refresh is delayed. Successful
 refresh intervals have ±10% jitter; each fetch has a 10-second total deadline.
 There are at most 32 sources per verifier, an 8 MiB response limit per source,
 and 100,000 entries per feed. Malformed CIDRs reject the whole replacement.
-Refresh/FCrDNS times must be positive and at most 365 days. The initial snapshot
+Refresh/FCrDNS times must be positive and at most 365 days. Where the refresh time
+comes close to `ip_ranges_max_stale`, the next fetch starts at 90% of the latter, so
+that a healthy feed never goes stale in between. The initial snapshot
 is empty, so unknown bots are challenged until a feed or DNS result confirms them.
 
 ## Outcome logging
@@ -1059,7 +1081,8 @@ nginx) and read on every later start. Use an absolute path in a directory that
 user can write to and that survives a reboot. If the file exists but cannot be
 read or is malformed, nginx refuses to start. Adding the directive with a
 reload records the running store's identity, so the next restart already keeps
-the clearances.
+the clearances. `nginx -t` only checks that the file could be written and creates
+nothing. A reload replaces a file that holds another store's identity.
 
 The list of redeemed challenges is still lost in a restart. To keep a solution
 from being redeemed a second time, a restored store refuses every challenge

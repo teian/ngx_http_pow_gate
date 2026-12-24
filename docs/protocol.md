@@ -2,7 +2,7 @@
 
 The embedded solver and module must be upgraded together. V1 challenges and
 clearance cookies are rejected. Documented solver template URLs receive a
-module-version query during rendering to bypass cached legacy solvers. All PoW keys use canonical 65-byte uncompressed
+content-hash query during rendering to bypass cached legacy solvers. All PoW keys use canonical 65-byte uncompressed
 SEC1 P-256 encoding; signatures are WebCrypto's 64-byte raw `r || s` ECDSA/SHA-256.
 
 ## Endpoints
@@ -17,7 +17,8 @@ SEC1 P-256 encoding; signatures are WebCrypto's 64-byte raw `r || s` ECDSA/SHA-2
 | any | `{endpoint}trap` | [Honeypot](configuration.md#honeypot): logged when followed, answered with 404 |
 | any | `{endpoint}` + anything else | 404; never passed to the upstream |
 
-Unsupported methods return 405. Endpoints must resolve to the same policy and
+Unsupported methods return 405. A client whose decision is `deny` gets that
+status on every route unless it is trusted. Endpoints must resolve to the same policy and
 configuration as the protected content. For a different location's difficulty,
 configure a matching endpoint inside that location (for example
 `pow_gate_endpoint /search/.pow/;` on `/search/`). A weaker endpoint cannot mint a
@@ -199,7 +200,10 @@ invalidates existing clearances for that scope.
 ## Per-request proofs and limits
 
 `X-Pow-Proof: <base64url-signature>.<unix-seconds>` signs the exact UTF-8 message
-`<METHOD> <nginx-normalized-path> <unix-seconds>`. Present proofs are always
+`<METHOD> <path> <unix-seconds>`. The path has no query string and is either the one
+sent, still percent-encoded (what `URL.pathname` gives a script), or nginx's decoded
+and normalized one. Both are accepted. The former also holds after nginx redirects
+the request internally, for example through `try_files`. Present proofs are always
 verified against the clearance's public key and `pow_gate_proof_skew`.
 
 With `pow_gate_require_proof on`, absent proofs fail for fetch/XHR
@@ -265,8 +269,8 @@ fresh solve on upgrade. With Redis enabled, the namespace/epoch identify the
 issuer across nginx instances; switching backend or epoch invalidates existing
 credentials. [Redis coordination](redis.md) defines distributed redemption.
 
-The rendered solver URL includes the package version and a SHA-256 fingerprint
-of its contents. Only that exact URL has `Cache-Control: public,
+The rendered solver URL includes a SHA-256 fingerprint of the script's contents, but
+not the module version, which every client would see. Only that exact URL has `Cache-Control: public,
 max-age=31536000, immutable`, allowing the page and its workers to share the
 static script. Unversioned, obsolete or modified queries return the current
 script with `no-store`. Challenges, verification/status/pass responses and

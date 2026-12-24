@@ -71,8 +71,15 @@ Why ACCESS:
 - It sees the **matched location**, so per-location `pow_gate on|off` and
   `pow_gate_decision` are already resolved.
 - Returning `NGX_DECLINED` means "no objection, continue" — other ACCESS
-  handlers (e.g. `allow`/`deny`) still run. Returning `403`/serving the page
-  short-circuits.
+  handlers (e.g. `allow`/`deny`) still run. Refusing a client and serving the page
+  both finalize the request, so nothing after the gate can overrule them.
+- nginx runs the handler that was registered last first, and dynamic modules
+  register after the built-in ones. The gate therefore answers **before** nginx's own
+  `allow`/`deny`, `auth_basic` and `auth_request`. The content stays behind both, but
+  a client those rules reject still gets the challenge page and can use the `/.pow/`
+  routes. To keep an address away from these as well, deny it through
+  `pow_gate_decision` or refuse it earlier, for example with a `geo` variable and
+  `return 403` in the REWRITE phase.
 - `realip` has already run in POST_READ, so `$remote_addr` is the true client
   when behind a load balancer (provided you configured `set_real_ip_from`).
 

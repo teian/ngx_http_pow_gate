@@ -24,6 +24,10 @@ http {
 }
 ```
 
+Verifier names are unique. If your configuration already defines `search_engines`,
+`ai_search` or `ai_user_fetch`, remove that block or the one in `verifiers.conf`;
+nginx does not start with both.
+
 nginx tries a map's regular expressions in the order they appear, so the
 order of the `include` lines is the precedence between files. Put your own
 entries before the includes to override a bundled one.
